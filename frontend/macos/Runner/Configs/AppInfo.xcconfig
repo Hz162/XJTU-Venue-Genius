@@ -1,0 +1,5 @@
+PRODUCT_NAME = xjtu_venue_genius
+
+PRODUCT_BUNDLE_IDENTIFIER = com.example.xjtuVenueGenius
+
+PRODUCT_COPYRIGHT = Copyright © 2026 com.example. All rights reserved.
