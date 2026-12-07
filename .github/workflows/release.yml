@@ -232,6 +232,7 @@ jobs:
         run: |
           find artifacts -type f -exec mv {} ./ \;
           rm -rf artifacts
+          cp "XJTU-Venue-Genius-使用说明书.pdf" "XJTU-Venue-Genius-User-Manual.pdf"
           ls -lh
 
       - name: Create/Update Release
@@ -244,6 +245,18 @@ jobs:
             XJTU-Venue-Genius-linux-x64.deb
             XJTU-Venue-Genius-linux-x64.tar.gz
             XJTU-Venue-Genius-macos.dmg
-            XJTU-Venue-Genius-使用说明书.pdf
+            XJTU-Venue-Genius-User-Manual.pdf
           fail_on_unmatched_files: true
           body_path: RELEASE.md
+
+      - name: Set Chinese label on User Manual asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          ASSET_ID=$(gh api "repos/${{ github.repository }}/releases/tags/${TAG_NAME}" --jq '.assets[] | select(.name == "XJTU-Venue-Genius-User-Manual.pdf") | .id')
+          if [ -n "$ASSET_ID" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/releases/assets/${ASSET_ID}" \
+              -f name="XJTU-Venue-Genius-User-Manual.pdf" \
+              -f label="XJTU-Venue-Genius-使用说明书.pdf (中文图文手册)"
+          fi

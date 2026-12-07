@@ -27,4 +27,4 @@
 - **便携版**: 解压 `XJTU-Venue-Genius-linux-x64.tar.gz`，运行 `./xjtu_venue_genius`
 
 ### 图文使用说明书
-- 详细操作流程、24 场馆放号天数与单笔上限速查表、多运动/多时段配置配方请参阅附件 **`XJTU-Venue-Genius-使用说明书.pdf`**。
+- 详细操作流程、24 场馆放号天数与单笔上限速查表、多运动/多时段配置配方请参阅附件 **`XJTU-Venue-Genius-使用说明书.pdf`**（下载文件名 `XJTU-Venue-Genius-User-Manual.pdf`）。
