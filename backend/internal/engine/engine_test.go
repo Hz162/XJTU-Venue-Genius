@@ -204,17 +204,26 @@ func TestEngine_SprintSuspendsWatchWithin30Seconds(t *testing.T) {
 }
 
 func TestEngine_SprintNoticeContinuesWithoutErrorAndDrops(t *testing.T) {
+	var curMu sync.Mutex
 	cur := time.Date(2026, 12, 4, 7, 59, 59, 900_000_000, config.BeijingLoc)
+	nowFn := func() time.Time {
+		curMu.Lock()
+		defer curMu.Unlock()
+		return cur
+	}
 	api := newFakeAPI()
 	released := false
 	api.fetchFn = func(ctx context.Context, serviceID int, date string) ([]venue.AreaSlot, error) {
-		if !released {
+		curMu.Lock()
+		isReleased := released
+		curMu.Unlock()
+		if !isReleased {
 			return nil, &venue.NoticeError{Message: "未到预订时间"}
 		}
 		return []venue.AreaSlot{{AreaDetailID: 9, StockID: 90, AreaName: "3号场", TimeSlot: "18:00-19:00", Price: 20, Date: date, Surplus: 1}}, nil
 	}
 
-	eng, store, _, _ := newTestEngine(t, api, func() time.Time { return cur })
+	eng, store, _, _ := newTestEngine(t, api, nowFn)
 	_, _ = store.UpsertRule(config.WatchRule{
 		ID: "sprint-1", Enabled: true, Priority: 1, VenueID: 42, DateMode: "relative", RelativeDays: 2,
 		TimeSlots: []string{"18:00-19:00"}, ConsecutiveHours: 1, CourtPolicy: config.CourtPolicy{AllowAnyFallback: true}, Mode: "sprint",
@@ -226,8 +235,10 @@ func TestEngine_SprintNoticeContinuesWithoutErrorAndDrops(t *testing.T) {
 		t.Fatalf("NoticeError during sprint must not count as network error, got %d", eng.consecutiveNetErrors())
 	}
 
+	curMu.Lock()
 	cur = time.Date(2026, 12, 4, 8, 0, 0, 100_000_000, config.BeijingLoc)
 	released = true
+	curMu.Unlock()
 	eng.runSingleTick(context.Background())
 	st := eng.Status()
 	if st.State != StateAwaitingCaptcha || st.Pending == nil || st.Pending.Date != "2026-12-06" {
@@ -365,8 +376,11 @@ func TestEngine_EmptyReleaseDateSprintStaysPinnedPastT0AndStopsAfterBurst(t *tes
 	released := false
 	var queriedDates []string
 	api.fetchFn = func(ctx context.Context, serviceID int, date string) ([]venue.AreaSlot, error) {
+		curMu.Lock()
 		queriedDates = append(queriedDates, date)
-		if !released {
+		isReleased := released
+		curMu.Unlock()
+		if !isReleased {
 			return nil, &venue.NoticeError{Message: "未到预订时间"}
 		}
 		return []venue.AreaSlot{{AreaDetailID: 9, StockID: 90, AreaName: "3号场", TimeSlot: "18:00-19:00", Price: 20, Date: date, Surplus: 1}}, nil
@@ -802,15 +816,23 @@ func TestEngine_WhiteHorseRateLimitNoticeTriggersAdaptiveCooldown(t *testing.T) 
 }
 
 func TestEngine_UnreleasedDateSprintWaitsQuietlyAndPinsTargetDateWhenConvertedToWatch(t *testing.T) {
+	var mu sync.Mutex
 	now := time.Date(2026, 12, 7, 16, 0, 0, 0, config.BeijingLoc)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
 	var queriedDates []string
 	api := newFakeAPI()
 	api.fetchFn = func(ctx context.Context, serviceID int, date string) ([]venue.AreaSlot, error) {
+		mu.Lock()
 		queriedDates = append(queriedDates, date)
+		mu.Unlock()
 		return nil, nil
 	}
 
-	eng, store, _, _ := newTestEngine(t, api, func() time.Time { return now })
+	eng, store, _, _ := newTestEngine(t, api, nowFn)
 	// Unreleased future date 2026-12-12 (advanceDay=4 -> releases on 2026-12-08 08:40:00)
 	_, _ = store.UpsertRule(config.WatchRule{
 		ID: "future-sprint", Name: "周六未放号预抢", Enabled: true, Priority: 1, VenueID: 42,
@@ -823,24 +845,38 @@ func TestEngine_UnreleasedDateSprintWaitsQuietlyAndPinsTargetDateWhenConvertedTo
 
 	// 1) Before release day (2026-12-07 16:00), sprint rule must NOT waste requests polling unreleased slots
 	eng.runSingleTick(context.Background())
-	if len(queriedDates) != 0 {
+	mu.Lock()
+	n0 := len(queriedDates)
+	mu.Unlock()
+	if n0 != 0 {
 		t.Fatalf("expected 0 slot queries before release window, got %v", queriedDates)
 	}
 
 	// 2) At release burst (2026-12-08 08:40:00), queries exact target date 2026-12-12
+	mu.Lock()
 	now = time.Date(2026, 12, 8, 8, 40, 0, 0, config.BeijingLoc)
+	mu.Unlock()
 	eng.runSingleTick(context.Background())
+	mu.Lock()
 	if len(queriedDates) != 1 || queriedDates[0] != "2026-12-12" {
+		mu.Unlock()
 		t.Fatalf("expected sprint burst to query 2026-12-12, got %v", queriedDates)
 	}
+	mu.Unlock()
 
 	// 3) After burst ends (2026-12-08 08:42:00), converts to watch AND stays pinned to 2026-12-12 even the next day (2026-12-09)
+	mu.Lock()
 	now = time.Date(2026, 12, 8, 8, 42, 0, 0, config.BeijingLoc)
+	mu.Unlock()
 	eng.runSingleTick(context.Background())
 
+	mu.Lock()
 	queriedDates = nil
 	now = time.Date(2026, 12, 9, 10, 0, 0, 0, config.BeijingLoc)
+	mu.Unlock()
 	eng.runSingleTick(context.Background())
+	mu.Lock()
+	defer mu.Unlock()
 	if len(queriedDates) != 1 || queriedDates[0] != "2026-12-12" {
 		t.Fatalf("expected post-burst watch to stay pinned on 2026-12-12 across midnight, got %v", queriedDates)
 	}
