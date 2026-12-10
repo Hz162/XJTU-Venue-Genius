@@ -158,6 +158,30 @@ Win32Window::MessageHandler(HWND hwnd,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
   switch (message) {
+    case WM_NCCALCSIZE: {
+      // Flutter draws the entire title bar. Removing WS_CAPTION alone leaves
+      // a DWM non-client strip at the top of a resizable window.
+      if (wparam) {
+        auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+        if (IsZoomed(hwnd)) {
+          MONITORINFO monitor = {sizeof(monitor)};
+          if (GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            params->rgrc[0] = monitor.rcWork;
+          }
+        } else {
+          const UINT dpi = FlutterDesktopGetDpiForMonitor(
+              MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+          const int frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) +
+                            GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+          // Retain the native side/bottom resize frame; only remove the top.
+          params->rgrc[0].left += frame;
+          params->rgrc[0].right -= frame;
+          params->rgrc[0].bottom -= frame;
+        }
+        return 0;
+      }
+      break;
+    }
     case WM_DESTROY:
       window_handle_ = nullptr;
       Destroy();

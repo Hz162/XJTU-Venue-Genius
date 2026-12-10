@@ -50,6 +50,7 @@ type SprintConfig struct {
 	BurstSeconds    int    `json:"burstSeconds"`
 	BurstIntervalMs int    `json:"burstIntervalMs"`
 	AfterBurst      string `json:"afterBurst"`
+	ProbeLeadMs     int    `json:"probeLeadMs"`
 }
 
 type WatchRule struct {
@@ -63,7 +64,8 @@ type WatchRule struct {
 	FixedDate           string        `json:"fixedDate,omitempty"`
 	RelativeDays        int           `json:"relativeDays"`
 	TimeSlots           []string      `json:"timeSlots"`
-	ConsecutiveHours    int           `json:"consecutiveHours"`
+	ConsecutiveHours    int           `json:"consecutiveHours"` // Legacy name: number of actual time slots.
+	ConsecutiveFallback string        `json:"consecutiveFallback"`
 	FulfillAllTimeSlots bool          `json:"fulfillAllTimeSlots,omitempty"`
 	FulfilledTimeSlots  []string      `json:"fulfilledTimeSlots,omitempty"`
 	CourtPolicy         CourtPolicy   `json:"courtPolicy"`
@@ -164,8 +166,13 @@ func NormalizeRule(r WatchRule) (WatchRule, error) {
 
 	if r.ConsecutiveHours <= 1 {
 		r.ConsecutiveHours = 1
-	} else {
-		r.ConsecutiveHours = 2
+	}
+	switch r.ConsecutiveFallback {
+	case "", "none":
+		r.ConsecutiveFallback = "none"
+	case "single":
+	default:
+		return r, fmt.Errorf("consecutiveFallback 必须为 none 或 single")
 	}
 
 	if r.CourtPolicy.PreferredCourts == nil {
@@ -225,6 +232,10 @@ func NormalizeRule(r WatchRule) (WatchRule, error) {
 		} else if sc.BurstIntervalMs > 500 {
 			sc.BurstIntervalMs = 500
 		}
+		if sc.ProbeLeadMs == 0 {
+			sc.ProbeLeadMs = 1000
+		}
+		sc.ProbeLeadMs = max(500, min(sc.ProbeLeadMs, 5000))
 		if sc.AfterBurst != "watch" && sc.AfterBurst != "stop" {
 			sc.AfterBurst = "watch"
 		}

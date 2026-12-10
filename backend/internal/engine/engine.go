@@ -31,7 +31,6 @@ const (
 	pendingTTL             = 90 * time.Second
 	slotTakenCooldown      = 30 * time.Second
 	sprintWatchProtectLead = 30 * time.Second
-	sprintBurstLead        = 200 * time.Millisecond
 	maxRecentLogs          = 120
 )
 
@@ -57,27 +56,31 @@ type PendingBooking struct {
 }
 
 type SprintCountdown struct {
-	RuleID      string    `json:"ruleId"`
-	RuleName    string    `json:"ruleName"`
-	VenueName   string    `json:"venueName"`
-	ReleaseAt   time.Time `json:"releaseAt"`
-	TargetDate  string    `json:"targetDate"`
-	RemainingMs int64     `json:"remainingMs"`
-	Phase       string    `json:"phase"`
+	RuleID             string            `json:"ruleId"`
+	RuleName           string            `json:"ruleName"`
+	VenueName          string            `json:"venueName"`
+	ReleaseAt          time.Time         `json:"releaseAt"`
+	TargetDate         string            `json:"targetDate"`
+	RemainingMs        int64             `json:"remainingMs"`
+	Phase              string            `json:"phase"`
+	ProbeStartsAt      time.Time         `json:"probeStartsAt"`
+	EstimatedReleaseAt *time.Time        `json:"estimatedReleaseAt,omitempty"`
+	Readiness          *SessionReadiness `json:"readiness,omitempty"`
 }
 
 type StatusSnapshot struct {
-	State             string           `json:"state"`
-	Running           bool             `json:"running"`
-	StartedAt         *time.Time       `json:"startedAt,omitempty"`
-	PollCount         int64            `json:"pollCount"`
-	LastPollAt        *time.Time       `json:"lastPollAt,omitempty"`
-	ActiveRuleCount   int              `json:"activeRuleCount"`
-	NextSprint        *SprintCountdown `json:"nextSprint,omitempty"`
-	Pending           *PendingBooking  `json:"pending,omitempty"`
-	ClockOffsetMs     int64            `json:"clockOffsetMs"`
-	HasMemoryPassword bool             `json:"hasMemoryPassword"`
-	RecentLogs        []LogEntry       `json:"recentLogs"`
+	State             string              `json:"state"`
+	Running           bool                `json:"running"`
+	StartedAt         *time.Time          `json:"startedAt,omitempty"`
+	PollCount         int64               `json:"pollCount"`
+	LastPollAt        *time.Time          `json:"lastPollAt,omitempty"`
+	ActiveRuleCount   int                 `json:"activeRuleCount"`
+	NextSprint        *SprintCountdown    `json:"nextSprint,omitempty"`
+	Pending           *PendingBooking     `json:"pending,omitempty"`
+	ClockOffsetMs     int64               `json:"clockOffsetMs"`
+	ClockEstimate     venue.ClockEstimate `json:"clockEstimate"`
+	HasMemoryPassword bool                `json:"hasMemoryPassword"`
+	RecentLogs        []LogEntry          `json:"recentLogs"`
 }
 
 type SubmitOutcome struct {
@@ -91,6 +94,7 @@ type pinnedSprint struct {
 	configKey  string
 	releaseAt  time.Time
 	targetDate string
+	window     sprintWindow
 }
 
 type Engine struct {
@@ -103,17 +107,23 @@ type Engine struct {
 	broadcaster *Broadcaster
 	nowFn       func() time.Time
 
-	state          string
-	running        bool
-	cancel         context.CancelFunc
-	startedAt      *time.Time
-	pollCount      int64
-	lastPollAt     *time.Time
-	clockOffsetNs  atomic.Int64
-	netErrors      int
-	preWarmedRules map[string]bool
-	pinnedSprints  map[string]pinnedSprint
-	cooldowns      map[string]time.Time
+	state            string
+	running          bool
+	cancel           context.CancelFunc
+	startedAt        *time.Time
+	pollCount        int64
+	lastPollAt       *time.Time
+	clockOffsetNs    atomic.Int64
+	clockEstimate    venue.ClockEstimate
+	clockSyncing     bool
+	clockLastAttempt time.Time
+	warmupStatus     map[string]SessionReadiness
+	readinessFlight  sessionReadinessFlight
+	lateCheckedRules map[string]bool
+	netErrors        int
+	preWarmedRules   map[string]bool
+	pinnedSprints    map[string]pinnedSprint
+	cooldowns        map[string]time.Time
 
 	pending         *PendingBooking
 	pendingReserved bool
@@ -135,17 +145,19 @@ func New(
 		nowFn = time.Now
 	}
 	return &Engine{
-		store:          store,
-		mgr:            mgr,
-		authSvc:        authSvc,
-		api:            api,
-		broadcaster:    broadcaster,
-		nowFn:          nowFn,
-		state:          StateIdle,
-		preWarmedRules: make(map[string]bool),
-		pinnedSprints:  make(map[string]pinnedSprint),
-		cooldowns:      make(map[string]time.Time),
-		logs:           make([]LogEntry, 0, maxRecentLogs),
+		store:            store,
+		mgr:              mgr,
+		authSvc:          authSvc,
+		api:              api,
+		broadcaster:      broadcaster,
+		nowFn:            nowFn,
+		state:            StateIdle,
+		preWarmedRules:   make(map[string]bool),
+		warmupStatus:     make(map[string]SessionReadiness),
+		lateCheckedRules: make(map[string]bool),
+		pinnedSprints:    make(map[string]pinnedSprint),
+		cooldowns:        make(map[string]time.Time),
+		logs:             make([]LogEntry, 0, maxRecentLogs),
 	}
 }
 
@@ -156,19 +168,19 @@ func (e *Engine) SetVault(v *vault.Store) {
 }
 
 func (e *Engine) now() time.Time {
-	return e.nowFn().Add(time.Duration(e.clockOffsetNs.Load()))
+	return e.nowFn()
 }
 
 func sprintConfigKey(r config.WatchRule) string {
 	if r.SprintConfig == nil {
 		return ""
 	}
-	return fmt.Sprintf("%s|%s|%s|%s|%d",
+	return fmt.Sprintf("%s|%s|%s|%s|%d|%d|%d",
 		r.SprintConfig.ReleaseDate,
 		r.SprintConfig.ReleaseTime,
 		r.DateMode,
 		r.FixedDate,
-		r.RelativeDays,
+		r.RelativeDays, r.SprintConfig.ProbeLeadMs, r.SprintConfig.BurstSeconds,
 	)
 }
 
@@ -178,6 +190,11 @@ func (e *Engine) resolvePinnedSprintLocked(r config.WatchRule, now time.Time) (t
 	}
 	key := sprintConfigKey(r)
 	if existing, ok := e.pinnedSprints[r.ID]; ok && existing.configKey == key {
+		if !existing.window.frozen {
+			existing.window = makeSprintWindow(existing.releaseAt, *r.SprintConfig, e.clockEstimate, now, e.store.Get().Settings.ClockSyncEnabled)
+			existing.window.frozen = !now.Before(existing.window.protectStart)
+			e.pinnedSprints[r.ID] = existing
+		}
 		return existing.releaseAt, existing.targetDate, nil
 	}
 	rel, err := config.ResolveReleaseTime(*r.SprintConfig, now)
@@ -191,10 +208,13 @@ func (e *Engine) resolvePinnedSprintLocked(r config.WatchRule, now time.Time) (t
 		anchor := time.Date(rel.Year(), rel.Month(), rel.Day(), 0, 0, 0, 0, config.BeijingLoc)
 		targetDate = anchor.AddDate(0, 0, r.RelativeDays).Format("2006-01-02")
 	}
+	w := makeSprintWindow(rel, *r.SprintConfig, e.clockEstimate, now, e.store.Get().Settings.ClockSyncEnabled)
+	w.frozen = !now.Before(w.protectStart)
 	e.pinnedSprints[r.ID] = pinnedSprint{
 		configKey:  key,
 		releaseAt:  rel,
 		targetDate: targetDate,
+		window:     w,
 	}
 	return rel, targetDate, nil
 }
@@ -230,6 +250,8 @@ func (e *Engine) Start() error {
 	e.startedAt = &now
 	e.netErrors = 0
 	e.preWarmedRules = make(map[string]bool)
+	e.warmupStatus = make(map[string]SessionReadiness)
+	e.lateCheckedRules = make(map[string]bool)
 	e.pinnedSprints = make(map[string]pinnedSprint)
 	if e.pending == nil && !e.pendingReserved {
 		e.state = StateRunning
@@ -246,18 +268,6 @@ func (e *Engine) Start() error {
 
 	go e.loop(ctx)
 	return nil
-}
-
-func (e *Engine) syncClockOffset(ctx context.Context) {
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if offset, err := e.api.ProbeClockOffset(probeCtx); err == nil {
-		e.clockOffsetNs.Store(int64(offset))
-		if offset != 0 {
-			e.appendLog("info", fmt.Sprintf("服务端时钟偏差校准: %+dms", offset.Milliseconds()))
-		}
-		e.publishStatus()
-	}
 }
 
 func (e *Engine) Stop() {
@@ -329,6 +339,7 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 		sprintProtectActive bool
 		sprintBurstActive   bool
 		minBurstIntervalMs  = 500
+		earlyProbeOnly      = true
 		dueEntries          []activeRuleEntry
 		enabledCount        int
 		nearestWait         = time.Duration(cfg.Settings.WatchIntervalMs) * time.Millisecond
@@ -345,14 +356,16 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 		sc := *r.SprintConfig
 		e.mu.Lock()
 		relTime, targetDate, err := e.resolvePinnedSprintLocked(r, now)
+		window := e.pinnedSprints[r.ID].window
 		e.mu.Unlock()
 		if err != nil {
 			continue
 		}
+		_ = relTime
 		preWarmDur := time.Duration(sc.PreWarmSeconds) * time.Second
-		burstEnd := relTime.Add(time.Duration(sc.BurstSeconds) * time.Second)
-		burstStart := relTime.Add(-sprintBurstLead)
-		protectStart := relTime.Add(-sprintWatchProtectLead)
+		burstEnd := window.burstEnd
+		burstStart := window.probeStart
+		protectStart := window.protectStart
 
 		if now.After(burstEnd) {
 			e.mu.Lock()
@@ -368,7 +381,7 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 			continue
 		}
 
-		if !now.Before(relTime.Add(-preWarmDur)) && now.Before(relTime) {
+		if !now.Before(protectStart.Add(sprintWatchProtectLead-preWarmDur)) && now.Before(burstStart) {
 			e.mu.Lock()
 			alreadyPreWarmed := e.preWarmedRules[r.ID]
 			if !alreadyPreWarmed {
@@ -381,14 +394,30 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 			}
 		}
 
+		if !now.Before(protectStart.Add(sprintWatchProtectLead-10*time.Second)) && now.Before(burstStart) {
+			e.mu.Lock()
+			checked := e.lateCheckedRules[r.ID]
+			e.lateCheckedRules[r.ID] = true
+			e.mu.Unlock()
+			if !checked {
+				go e.checkSessionReady(ctx, r, "late")
+			}
+		}
+
 		if !now.Before(protectStart) && !now.After(burstEnd) {
 			sprintProtectActive = true
 		}
 
 		if !now.Before(burstStart) && !now.After(burstEnd) {
 			sprintBurstActive = true
-			if sc.BurstIntervalMs < minBurstIntervalMs {
-				minBurstIntervalMs = sc.BurstIntervalMs
+			interval := sc.BurstIntervalMs
+			if now.Before(window.fastStart) {
+				interval = max(interval, int(earlyProbeInterval/time.Millisecond))
+			} else {
+				earlyProbeOnly = false
+			}
+			if interval < minBurstIntervalMs {
+				minBurstIntervalMs = interval
 			}
 			dueEntries = append(dueEntries, activeRuleEntry{rule: r, targetDate: targetDate, isSprint: true})
 		} else if until := burstStart.Sub(now); until > 0 && until < nearestWait {
@@ -434,20 +463,40 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 		key   targetKey
 		slots []venue.AreaSlot
 		err   error
+		limit int
 	}
 
 	results := make([]fetchResult, 0, len(targetMap))
 	var resMu sync.Mutex
 
+	if sprintBurstActive && earlyProbeOnly {
+		ctx = venue.WithQueryInterval(ctx, earlyProbeInterval)
+	}
 	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(2)
 	for k := range targetMap {
 		tk := k
 		g.Go(func() error {
 			reqCtx, cancel := context.WithTimeout(gctx, 8*time.Second)
 			defer cancel()
+			limit := 0
+			if limits, ok := e.api.(interface {
+				EnsureBookingLimit(context.Context, int) (int, error)
+			}); ok {
+				var limitErr error
+				limit, limitErr = limits.EnsureBookingLimit(reqCtx, tk.venueID)
+				if limitErr != nil {
+					resMu.Lock()
+					results = append(results, fetchResult{key: tk, err: limitErr})
+					resMu.Unlock()
+					return nil
+				}
+			} else if limits, ok := e.api.(interface{ BookingLimit(int) int }); ok {
+				limit = limits.BookingLimit(tk.venueID)
+			}
 			slots, err := e.api.FetchSlots(reqCtx, tk.venueID, tk.date, false)
 			resMu.Lock()
-			results = append(results, fetchResult{key: tk, slots: slots, err: err})
+			results = append(results, fetchResult{key: tk, slots: slots, err: err, limit: limit})
 			resMu.Unlock()
 			return nil
 		})
@@ -473,10 +522,17 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 		hadNetErr      bool
 		hadAuthErr     bool
 		hadRateLimited bool
+		rateLimitDelay = 3 * time.Second
 	)
 
 	for _, r := range results {
 		if r.err != nil {
+			var rateErr *venue.RateLimitError
+			if errors.As(r.err, &rateErr) {
+				hadRateLimited = true
+				rateLimitDelay = max(rateLimitDelay, rateErr.RetryAfter)
+				continue
+			}
 			var notice *venue.NoticeError
 			if errors.As(r.err, &notice) {
 				if strings.Contains(notice.Message, "请求频繁") || strings.Contains(notice.Message, "频繁") {
@@ -496,7 +552,7 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 			continue
 		}
 		for _, ent := range targetMap[r.key] {
-			cands := matcher.MatchRule(ent.rule, ent.targetDate, r.slots, now, cooldownSnapshot, 0)
+			cands := matcher.MatchRule(ent.rule, ent.targetDate, r.slots, now, cooldownSnapshot, r.limit)
 			allCandidates = append(allCandidates, cands...)
 		}
 	}
@@ -504,6 +560,11 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 	if hadAuthErr {
 		e.handleAuthExpired(ctx)
 		return 2 * time.Second
+	}
+
+	if hadRateLimited {
+		e.publishStatus()
+		return rateLimitDelay
 	}
 
 	if len(allCandidates) > 0 {
@@ -518,11 +579,6 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 			e.appendLog("warn", fmt.Sprintf("命中后拉取滑块失败: %v", err))
 		}
 		return 300 * time.Millisecond
-	}
-
-	if hadRateLimited {
-		e.publishStatus()
-		return 3 * time.Second
 	}
 
 	if hadNetErr {
@@ -552,17 +608,8 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 }
 
 func (e *Engine) runPreWarm(ctx context.Context, rule config.WatchRule) {
-	e.appendLog("info", fmt.Sprintf("冲刺预热：检查「%s」登录会话...", rule.Name))
-	if e.authSvc == nil {
-		return
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if e.authSvc.IsSessionAlive(probeCtx) {
-		e.appendLog("info", "冲刺预热：会话有效，等待放号")
-		return
-	}
-	e.handleAuthExpired(probeCtx)
+	e.checkSessionReady(ctx, rule, "early")
+	e.syncClockOffset(ctx)
 }
 
 func (e *Engine) handleAuthExpired(ctx context.Context) {
@@ -1192,27 +1239,38 @@ func (e *Engine) Status() StatusSnapshot {
 			if err != nil {
 				continue
 			}
-			burstEnd := rel.Add(time.Duration(r.SprintConfig.BurstSeconds) * time.Second)
+			window := e.pinnedSprints[r.ID].window
+			burstEnd := window.burstEnd
 			if now.After(burstEnd) {
 				continue
 			}
 			rem := rel.Sub(now)
 			phase := "waiting"
-			if !now.Before(rel.Add(-sprintBurstLead)) {
+			if !now.Before(window.fastStart) {
 				phase = "burst"
-			} else if !now.Before(rel.Add(-sprintWatchProtectLead)) {
+			} else if !now.Before(window.probeStart) {
+				phase = "probing"
+			} else if !now.Before(window.protectStart) {
 				phase = "protected"
 			} else if !now.Before(rel.Add(-time.Duration(r.SprintConfig.PreWarmSeconds) * time.Second)) {
 				phase = "prewarm"
 			}
 			cand := &SprintCountdown{
-				RuleID:      r.ID,
-				RuleName:    r.Name,
-				VenueName:   r.VenueName,
-				ReleaseAt:   rel,
-				TargetDate:  tDate,
-				RemainingMs: rem.Milliseconds(),
-				Phase:       phase,
+				RuleID:        r.ID,
+				RuleName:      r.Name,
+				VenueName:     r.VenueName,
+				ReleaseAt:     rel,
+				TargetDate:    tDate,
+				RemainingMs:   rem.Milliseconds(),
+				Phase:         phase,
+				ProbeStartsAt: window.probeStart,
+			}
+			if !window.estimatedRelease.IsZero() {
+				estimated := window.estimatedRelease
+				cand.EstimatedReleaseAt = &estimated
+			}
+			if readiness, ok := e.warmupStatus[r.ID]; ok {
+				cand.Readiness = &readiness
 			}
 			if nextSprint == nil || cand.ReleaseAt.Before(nextSprint.ReleaseAt) {
 				nextSprint = cand
@@ -1235,7 +1293,8 @@ func (e *Engine) Status() StatusSnapshot {
 		ActiveRuleCount:   active,
 		NextSprint:        nextSprint,
 		Pending:           pCopy,
-		ClockOffsetMs:     time.Duration(e.clockOffsetNs.Load()).Milliseconds(),
+		ClockOffsetMs:     0, // Retained for old clients: no scheduling clock adjustment.
+		ClockEstimate:     e.clockStatusLocked(now, cfg.Settings.ClockSyncEnabled),
 		HasMemoryPassword: e.mgr != nil && e.mgr.HasMemoryPassword(),
 		RecentLogs:        logsCopy,
 	}

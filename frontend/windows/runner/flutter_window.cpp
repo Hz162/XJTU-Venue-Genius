@@ -2,9 +2,27 @@
 
 #include <optional>
 #include <shellapi.h>
+#include <commctrl.h>
+#include <windowsx.h>
 #include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+LRESULT CALLBACK ResizeTopEdge(HWND child, UINT message, WPARAM wparam,
+                               LPARAM lparam, UINT_PTR, DWORD_PTR parent_data) {
+  const HWND parent = reinterpret_cast<HWND>(parent_data);
+  if (message == WM_NCHITTEST && !IsZoomed(parent)) {
+    RECT bounds{};
+    GetWindowRect(parent, &bounds);
+    const int border = GetSystemMetricsForDpi(SM_CYSIZEFRAME, GetDpiForWindow(parent)) +
+                       GetSystemMetricsForDpi(SM_CXPADDEDBORDER, GetDpiForWindow(parent));
+    const int y = GET_Y_LPARAM(lparam);
+    if (y >= bounds.top && y < bounds.top + border) return HTTRANSPARENT;
+  }
+  return DefSubclassProc(child, message, wparam, lparam);
+}
+}
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -27,6 +45,8 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  SetWindowSubclass(flutter_controller_->view()->GetNativeWindow(), ResizeTopEdge,
+                    1, reinterpret_cast<DWORD_PTR>(hwnd_));
 
   ime_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -151,6 +171,24 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               LPARAM const lparam) noexcept {
   if (hwnd_ == nullptr) {
     hwnd_ = hwnd;
+  }
+
+  if (message == WM_NCHITTEST && !IsZoomed(hwnd)) {
+    RECT bounds{};
+    GetWindowRect(hwnd, &bounds);
+    const int border = GetSystemMetricsForDpi(SM_CYSIZEFRAME, GetDpiForWindow(hwnd)) +
+                       GetSystemMetricsForDpi(SM_CXPADDEDBORDER, GetDpiForWindow(hwnd));
+    const int x = GET_X_LPARAM(lparam);
+    const int y = GET_Y_LPARAM(lparam);
+    if (y >= bounds.top && y < bounds.top + border) {
+      if (x < bounds.left + border) return HTTOPLEFT;
+      if (x >= bounds.right - border) return HTTOPRIGHT;
+      return HTTOP;
+    }
+  }
+
+  if (message == WM_NCCALCSIZE) {
+    return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
   }
 
   if (message == WM_ACTIVATEAPP) {

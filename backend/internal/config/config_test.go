@@ -99,8 +99,8 @@ func TestStore_RuleValidationAndPersistence(t *testing.T) {
 	if saved.Priority != 5 {
 		t.Fatalf("priority = %d, want 5", saved.Priority)
 	}
-	if saved.ConsecutiveHours != 2 {
-		t.Fatalf("consecutiveHours = %d, want 2", saved.ConsecutiveHours)
+	if saved.ConsecutiveHours != 5 {
+		t.Fatalf("consecutiveHours = %d, want 5 actual slots", saved.ConsecutiveHours)
 	}
 	if saved.CourtPolicy.SameCourtMode != "prefer_same" {
 		t.Fatalf("sameCourtMode = %q, want prefer_same", saved.CourtPolicy.SameCourtMode)
@@ -260,4 +260,3 @@ func TestSettingsAutoPayAndAutoLoginDefaultsAndLegacyUpgrade(t *testing.T) {
 		t.Fatal("显式开启 autoPay 后重载仍应为 true")
 	}
 }
-

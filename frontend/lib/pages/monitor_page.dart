@@ -85,9 +85,9 @@ class _MonitorPageState extends State<MonitorPage> {
     try {
       final results = await Future.wait([
         widget.api.listRules(),
-        widget.api
-            .vaultStatus()
-            .catchError((_) => VaultStatus(hasPayPassword: _hasPayPassword)),
+        widget.api.vaultStatus().catchError(
+              (_) => VaultStatus(hasPayPassword: _hasPayPassword),
+            ),
       ]);
       if (mounted) {
         setState(() {
@@ -111,9 +111,7 @@ class _MonitorPageState extends State<MonitorPage> {
         widget.api.listRules(),
         widget.api.listVenues(),
         widget.api.getSettings(),
-        widget.api
-            .vaultStatus()
-            .catchError((_) => const VaultStatus()),
+        widget.api.vaultStatus().catchError((_) => const VaultStatus()),
       ]);
       if (!mounted) return;
       setState(() {
@@ -141,6 +139,8 @@ class _MonitorPageState extends State<MonitorPage> {
       builder: (_) => RuleEditorDialog(
         venues: _venues,
         initialRule: initial,
+        loadSlots: (venueId, date) async =>
+            (await widget.api.fetchSlots(venueId, date)).slots,
       ),
     );
     if (result == null) return;
@@ -159,8 +159,9 @@ class _MonitorPageState extends State<MonitorPage> {
       });
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('保存规则失败：$e')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('保存规则失败：$e')));
       }
     }
   }
@@ -175,8 +176,9 @@ class _MonitorPageState extends State<MonitorPage> {
       });
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('更新失败：$e')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('更新失败：$e')));
       }
     }
   }
@@ -199,8 +201,9 @@ class _MonitorPageState extends State<MonitorPage> {
       widget.onStatusChanged(st);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(e.toString())));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(e.toString())));
       }
     } finally {
       if (mounted) setState(() => _togglingEngine = false);
@@ -221,8 +224,9 @@ class _MonitorPageState extends State<MonitorPage> {
       if (mounted) {
         setState(() => _settings = prev);
         widget.onSettingsChanged?.call(prev);
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('保存设置失败：$e')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('保存设置失败：$e')));
       }
     }
   }
@@ -240,32 +244,34 @@ class _MonitorPageState extends State<MonitorPage> {
       if (!mounted) return;
       setState(() => _hasPayPassword = hasPin);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(hasPin ? '支付密码已本地加密保存' : '已清空本地保存的支付密码'),
-        ),
+        SnackBar(content: Text(hasPin ? '支付密码已本地加密保存' : '已清空本地保存的支付密码')),
       );
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('保存支付密码失败：$e')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('保存支付密码失败：$e')));
       }
     }
   }
 
   String _formatCountdown(SprintCountdown sp) {
-    final target = sp.releaseAt;
-    final adjustedNow =
-        _now.add(Duration(milliseconds: widget.engineStatus.clockOffsetMs));
+    final target = sp.probeStartsAt ?? sp.releaseAt;
     final ms = target != null
-        ? target.difference(adjustedNow).inMilliseconds
+        ? target.difference(_now).inMilliseconds
         : sp.remainingMs;
-    if (ms <= 0) return '00:00:00.0（冲刺中）';
+    if (ms <= 0) return '正在探测 / 冲刺';
     final totalSec = ms ~/ 1000;
-    final tenths = (ms % 1000) ~/ 100;
     final h = (totalSec ~/ 3600).toString().padLeft(2, '0');
     final m = ((totalSec % 3600) ~/ 60).toString().padLeft(2, '0');
     final s = (totalSec % 60).toString().padLeft(2, '0');
-    return '$h:$m:$s.$tenths';
+    return '$h:$m:$s';
+  }
+
+  String _beijingClock(DateTime? value) {
+    if (value == null) return '—';
+    final bj = value.toUtc().add(const Duration(hours: 8));
+    return '${bj.hour.toString().padLeft(2, '0')}:${bj.minute.toString().padLeft(2, '0')}:${bj.second.toString().padLeft(2, '0')}';
   }
 
   @override
@@ -289,8 +295,11 @@ class _MonitorPageState extends State<MonitorPage> {
               ),
               child: const Row(
                 children: [
-                  Icon(Icons.info_outline_rounded,
-                      size: 16, color: warningColor),
+                  Icon(
+                    Icons.info_outline_rounded,
+                    size: 16,
+                    color: warningColor,
+                  ),
                   SizedBox(width: 8),
                   Expanded(
                     child: Text(
@@ -313,8 +322,11 @@ class _MonitorPageState extends State<MonitorPage> {
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.lock_open_rounded,
-                      size: 16, color: warningColor),
+                  const Icon(
+                    Icons.lock_open_rounded,
+                    size: 16,
+                    color: warningColor,
+                  ),
                   const SizedBox(width: 8),
                   const Expanded(
                     child: Text(
@@ -359,31 +371,54 @@ class _MonitorPageState extends State<MonitorPage> {
                             Text(
                               '状态：${_stateLabel(st.state)}  ·  已轮询 ${st.pollCount} 次  ·  启用规则 ${st.activeRuleCount} 条',
                               style: const TextStyle(
-                                  fontWeight: FontWeight.w600, fontSize: 13),
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13,
+                              ),
                             ),
                             if (nextSprint != null)
                               Text(
-                                '下一次冲刺：${nextSprint.ruleName} (${nextSprint.targetDate})  倒计时 ${_formatCountdown(nextSprint)}',
+                                '下一次冲刺：${nextSprint.ruleName} (${nextSprint.targetDate})  探测倒计时 ${_formatCountdown(nextSprint)}',
                                 style: const TextStyle(
                                   fontSize: 13,
                                   color: primaryColor,
                                   fontWeight: FontWeight.w700,
                                 ),
-                              )
-                            else
-                              Text(
-                                '捡漏间隔 ${_settings.watchIntervalMs}ms · 时钟校准 ${st.clockOffsetMs >= 0 ? '+' : ''}${st.clockOffsetMs}ms',
-                                style: const TextStyle(
-                                    fontSize: 12, color: textMuted),
                               ),
+                            Text(
+                              st.clockEstimate.description,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: textMuted,
+                              ),
+                            ),
+                            if (nextSprint != null) ...[
+                              Text(
+                                  '北京时间：本机放号点 ${_beijingClock(nextSprint.releaseAt)} · HTTP 估算点 ${_beijingClock(nextSprint.estimatedReleaseAt)} · 探测开始 ${_beijingClock(nextSprint.probeStartsAt)}',
+                                  style: const TextStyle(
+                                      fontSize: 12, color: textMuted)),
+                              Text(
+                                  nextSprint.readiness == null
+                                      ? '登录预热：等待检查场馆会话'
+                                      : '登录预热：${nextSprint.readiness!.message}${nextSprint.readiness!.state == 'ready' ? '（${_beijingClock(nextSprint.readiness!.checkedAt)} 已验证，临近放号会复核）' : ''}',
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      color:
+                                          nextSprint.readiness?.state == 'ready'
+                                              ? successColor
+                                              : warningColor)),
+                            ],
                           ],
                         ),
                       ),
                       SizedBox(
                         width: 130,
                         child: DropdownButtonFormField<int>(
-                          initialValue: [1500, 3000, 5000, 10000]
-                                  .contains(_settings.watchIntervalMs)
+                          initialValue: [
+                            1500,
+                            3000,
+                            5000,
+                            10000,
+                          ].contains(_settings.watchIntervalMs)
                               ? _settings.watchIntervalMs
                               : 3000,
                           decoration: const InputDecoration(labelText: '捡漏间隔'),
@@ -396,7 +431,8 @@ class _MonitorPageState extends State<MonitorPage> {
                           onChanged: (v) {
                             if (v != null) {
                               _updateSettings(
-                                  _settings.copyWith(watchIntervalMs: v));
+                                _settings.copyWith(watchIntervalMs: v),
+                              );
                             }
                           },
                         ),
@@ -426,40 +462,53 @@ class _MonitorPageState extends State<MonitorPage> {
                           color:
                               _settings.soundEnabled ? primaryColor : textMuted,
                         ),
-                        label:
-                            const Text('提示音', style: TextStyle(fontSize: 12)),
+                        label: const Text(
+                          '提示音',
+                          style: TextStyle(fontSize: 12),
+                        ),
                         selected: _settings.soundEnabled,
-                        onSelected: (v) =>
-                            _updateSettings(_settings.copyWith(soundEnabled: v)),
+                        onSelected: (v) => _updateSettings(
+                          _settings.copyWith(soundEnabled: v),
+                        ),
                       ),
                       FilterChip(
                         key: const Key('bring-to-front-toggle'),
-                        label:
-                            const Text('窗口置顶', style: TextStyle(fontSize: 12)),
+                        label: const Text(
+                          '窗口置顶',
+                          style: TextStyle(fontSize: 12),
+                        ),
                         selected: _settings.bringToFront,
-                        onSelected: (v) =>
-                            _updateSettings(_settings.copyWith(bringToFront: v)),
+                        onSelected: (v) => _updateSettings(
+                          _settings.copyWith(bringToFront: v),
+                        ),
                       ),
                       FilterChip(
                         key: const Key('auto-solve-toggle'),
-                        label:
-                            const Text('自动滑块', style: TextStyle(fontSize: 12)),
+                        label: const Text(
+                          '自动滑块',
+                          style: TextStyle(fontSize: 12),
+                        ),
                         selected: _settings.autoSolveCaptcha,
                         onSelected: (v) => _updateSettings(
-                            _settings.copyWith(autoSolveCaptcha: v)),
+                          _settings.copyWith(autoSolveCaptcha: v),
+                        ),
                       ),
                       FilterChip(
                         key: const Key('auto-pay-toggle'),
-                        label:
-                            const Text('自动付款', style: TextStyle(fontSize: 12)),
+                        label: const Text(
+                          '自动付款',
+                          style: TextStyle(fontSize: 12),
+                        ),
                         selected: _settings.autoPay,
                         onSelected: (v) =>
                             _updateSettings(_settings.copyWith(autoPay: v)),
                       ),
                       FilterChip(
                         key: const Key('auto-login-toggle'),
-                        label:
-                            const Text('自动登录', style: TextStyle(fontSize: 12)),
+                        label: const Text(
+                          '自动登录',
+                          style: TextStyle(fontSize: 12),
+                        ),
                         selected: _settings.autoLogin,
                         onSelected: (v) =>
                             _updateSettings(_settings.copyWith(autoLogin: v)),
@@ -530,15 +579,20 @@ class _MonitorPageState extends State<MonitorPage> {
                           child: Text(
                             '实时运行日志',
                             style: TextStyle(
-                                fontWeight: FontWeight.w700, fontSize: 13),
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13,
+                            ),
                           ),
                         ),
                         const Divider(height: 1),
                         Expanded(
                           child: st.recentLogs.isEmpty
                               ? const Center(
-                                  child: Text('暂无日志',
-                                      style: TextStyle(color: textMuted)))
+                                  child: Text(
+                                    '暂无日志',
+                                    style: TextStyle(color: textMuted),
+                                  ),
+                                )
                               : ListView.builder(
                                   reverse: true,
                                   padding: const EdgeInsets.all(10),
@@ -556,8 +610,10 @@ class _MonitorPageState extends State<MonitorPage> {
                                       padding: const EdgeInsets.only(bottom: 4),
                                       child: Text(
                                         '[${entry.timestamp}] ${entry.message}',
-                                        style:
-                                            TextStyle(fontSize: 12, color: c),
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: c,
+                                        ),
                                       ),
                                     );
                                   },
@@ -599,9 +655,8 @@ class _RuleTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isSprint = rule.mode == 'sprint';
-    final dateDesc = rule.dateMode == 'fixed'
-        ? rule.fixedDate
-        : '+${rule.relativeDays}天';
+    final dateDesc =
+        rule.dateMode == 'fixed' ? rule.fixedDate : '+${rule.relativeDays}天';
     final courtDesc = rule.courtPolicy.preferredCourts.isEmpty
         ? '任意场地'
         : '${rule.courtPolicy.preferredCourts.join(' > ')}${rule.courtPolicy.allowAnyFallback ? '（允许兜底）' : '（仅限偏好）'}';
@@ -620,18 +675,26 @@ class _RuleTile extends StatelessWidget {
                 runSpacing: 4,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  Text(rule.name,
-                      style: const TextStyle(
-                          fontWeight: FontWeight.w700, fontSize: 14)),
+                  Text(
+                    rule.name,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 14,
+                    ),
+                  ),
                   _Tag('P${rule.priority}', primaryColor),
                   _Tag(
-                      isSprint
-                          ? '冲刺 ${rule.sprintConfig?.releaseTime ?? ''} (${rule.sprintConfig?.burstIntervalMs ?? 100}ms)'
-                          : '捡漏',
-                      isSprint ? warningColor : accentColor),
+                    isSprint
+                        ? '冲刺 ${rule.sprintConfig?.releaseTime ?? ''} (${rule.sprintConfig?.burstIntervalMs ?? 100}ms)'
+                        : '捡漏',
+                    isSprint ? warningColor : accentColor,
+                  ),
                   _Tag(
-                      rule.consecutiveHours >= 2 ? '连订 2h' : '单订 1h',
-                      primaryColor),
+                    rule.consecutiveHours >= 2
+                        ? '连订 ${rule.consecutiveHours} 段${rule.consecutiveFallback == 'single' ? ' · 失败回退单段' : ''}'
+                        : '单时段',
+                    primaryColor,
+                  ),
                   if (rule.fulfillAllTimeSlots && rule.timeSlots.length > 1)
                     _Tag(
                       rule.fulfilledTimeSlots.isEmpty
@@ -651,15 +714,19 @@ class _RuleTile extends StatelessWidget {
                 spacing: 4,
                 runSpacing: 4,
                 children: rule.timeSlots
-                    .map((ts) => Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 6, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: bgColor,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text(ts, style: const TextStyle(fontSize: 11)),
-                        ))
+                    .map(
+                      (ts) => Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: bgColor,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(ts, style: const TextStyle(fontSize: 11)),
+                      ),
+                    )
                     .toList(),
               ),
             ],
@@ -672,8 +739,11 @@ class _RuleTile extends StatelessWidget {
         ),
         IconButton(
           tooltip: '删除',
-          icon: const Icon(Icons.delete_outline_rounded,
-              size: 18, color: dangerColor),
+          icon: const Icon(
+            Icons.delete_outline_rounded,
+            size: 18,
+            color: dangerColor,
+          ),
           onPressed: onDelete,
         ),
       ],
@@ -697,7 +767,10 @@ class _Tag extends StatelessWidget {
       child: Text(
         text,
         style: TextStyle(
-            fontSize: 11, color: color, fontWeight: FontWeight.w600),
+          fontSize: 11,
+          color: color,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     );
   }

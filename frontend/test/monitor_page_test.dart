@@ -109,7 +109,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('思源晚间连订'), findsOneWidget);
-    expect(find.textContaining('连订 2h'), findsOneWidget);
+    expect(find.textContaining('连订 2 段'), findsOneWidget);
     expect(find.textContaining('3号场'), findsOneWidget);
     expect(find.textContaining('无内存密码'), findsOneWidget);
 

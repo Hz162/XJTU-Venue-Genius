@@ -124,7 +124,7 @@ func HasRemainingTimeDemand(rule config.WatchRule) bool {
 			rem = append(rem, nk)
 		}
 	}
-	if rule.ConsecutiveHours <= 1 {
+	if rule.FulfillAllTimeSlots || rule.ConsecutiveHours <= 1 || rule.ConsecutiveFallback == "single" {
 		return len(rem) > 0
 	}
 	type rng struct{ s, e int }
@@ -135,14 +135,18 @@ func HasRemainingTimeDemand(rule config.WatchRule) bool {
 			parsed = append(parsed, rng{st, en})
 		}
 	}
+	sort.Slice(parsed, func(i, j int) bool { return parsed[i].s < parsed[j].s })
+	lengths := make([]int, len(parsed))
 	for i := range parsed {
-		for j := range parsed {
-			if i != j {
-				gap := parsed[j].s - parsed[i].e
-				if gap >= 0 && gap <= 1 {
-					return true
-				}
+		lengths[i] = 1
+		for j := 0; j < i; j++ {
+			gap := parsed[i].s - parsed[j].e
+			if gap >= 0 && gap <= 1 && lengths[j]+1 > lengths[i] {
+				lengths[i] = lengths[j] + 1
 			}
+		}
+		if lengths[i] >= rule.ConsecutiveHours {
+			return true
 		}
 	}
 	return false
@@ -246,13 +250,10 @@ func MatchRule(
 	cooldown map[string]time.Time,
 	maxAdvanceNum int,
 ) []Candidate {
-	hours := rule.ConsecutiveHours
-	if hours <= 1 {
-		hours = 1
-	} else {
-		hours = 2
-	}
-	if maxAdvanceNum > 0 && hours > maxAdvanceNum {
+	count := max(1, rule.ConsecutiveHours)
+	fullAllowed := maxAdvanceNum <= 0 || count <= maxAdvanceNum
+	fallback := count > 1 && rule.ConsecutiveFallback == "single"
+	if !fullAllowed && !fallback {
 		return nil
 	}
 
@@ -310,78 +311,103 @@ func MatchRule(
 	}
 
 	cands := make([]Candidate, 0)
-	if hours == 1 {
-		for _, s := range avail {
-			pair := []venue.AreaSlot{s}
-			key := CandidateKey(rule.VenueID, date, pair)
-			if inCooldown(key) {
-				continue
-			}
-			cands = append(cands, Candidate{
-				RuleID:     rule.ID,
-				RuleName:   rule.Name,
-				Priority:   rule.Priority,
-				VenueID:    rule.VenueID,
-				VenueName:  rule.VenueName,
-				Date:       date,
-				Slots:      pair,
-				SameCourt:  true,
-				TotalPrice: s.Price,
-				Key:        key,
-			})
+	seenKeys := make(map[string]struct{})
+	addCandidate := func(chain []venue.AreaSlot) {
+		key := CandidateKey(rule.VenueID, date, chain)
+		if _, duplicate := seenKeys[key]; duplicate || inCooldown(key) {
+			return
 		}
-	} else {
+		seenKeys[key] = struct{}{}
+		sameCourt, price := true, 0.0
+		for _, s := range chain {
+			price += s.Price
+			if s.AreaName != chain[0].AreaName {
+				sameCourt = false
+			}
+		}
+		cands = append(cands, Candidate{
+			RuleID: rule.ID, RuleName: rule.Name, Priority: rule.Priority,
+			VenueID: rule.VenueID, VenueName: rule.VenueName, Date: date,
+			Slots: append([]venue.AreaSlot(nil), chain...), SameCourt: sameCourt,
+			TotalPrice: price, Key: key,
+		})
+	}
+	if count > 1 && fullAllowed {
 		type parsedSlot struct {
-			slot  venue.AreaSlot
-			start int
-			end   int
+			slot       venue.AreaSlot
+			start, end int
 		}
 		parsed := make([]parsedSlot, 0, len(avail))
 		for _, s := range avail {
 			st, en, ok := parseTimeRangeMinutes(s.TimeSlot)
-			if !ok {
-				continue
+			if ok && en > st {
+				parsed = append(parsed, parsedSlot{s, st, en})
 			}
-			parsed = append(parsed, parsedSlot{slot: s, start: st, end: en})
 		}
-
-		sameMode := rule.CourtPolicy.SameCourtMode
-		if sameMode == "" {
-			sameMode = "prefer_same"
-		}
-		seenKeys := make(map[string]struct{})
-		for i := range parsed {
-			for j := range parsed {
-				if i == j {
-					continue
-				}
+		sort.SliceStable(parsed, func(i, j int) bool { return parsed[i].start < parsed[j].start })
+		// Prune incomplete paths before enumeration. During release a single
+		// missing segment otherwise expands courts^segments paths with no result.
+		remaining := make([]int, len(parsed))
+		sameRemaining := make([]int, len(parsed))
+		for i := len(parsed) - 1; i >= 0; i-- {
+			remaining[i], sameRemaining[i] = 1, 1
+			for j := i + 1; j < len(parsed); j++ {
 				gap := parsed[j].start - parsed[i].end
 				if gap < 0 || gap > 1 {
 					continue
 				}
-				sameCourt := parsed[i].slot.AreaName == parsed[j].slot.AreaName
-				if sameMode == "require_same" && !sameCourt {
-					continue
+				remaining[i] = max(remaining[i], 1+remaining[j])
+				if parsed[j].slot.AreaName == parsed[i].slot.AreaName {
+					sameRemaining[i] = max(sameRemaining[i], 1+sameRemaining[j])
 				}
-				pair := []venue.AreaSlot{parsed[i].slot, parsed[j].slot}
-				key := CandidateKey(rule.VenueID, date, pair)
-				if _, dup := seenKeys[key]; dup || inCooldown(key) {
-					continue
-				}
-				seenKeys[key] = struct{}{}
-				cands = append(cands, Candidate{
-					RuleID:     rule.ID,
-					RuleName:   rule.Name,
-					Priority:   rule.Priority,
-					VenueID:    rule.VenueID,
-					VenueName:  rule.VenueName,
-					Date:       date,
-					Slots:      pair,
-					SameCourt:  sameCourt,
-					TotalPrice: parsed[i].slot.Price + parsed[j].slot.Price,
-					Key:        key,
-				})
 			}
+		}
+		// Cap combinatorial growth across many courts. Same-court chains are
+		// enumerated first and fallback singles remain available after the cap.
+		const maxChains = 4096
+		const maxVisits = 20000
+		visits := 0
+		var walk func([]venue.AreaSlot, int, bool)
+		walk = func(chain []venue.AreaSlot, last int, sameOnly bool) {
+			availableLength := remaining[last]
+			if sameOnly {
+				availableLength = sameRemaining[last]
+			}
+			if len(chain)-1+availableLength < count {
+				return
+			}
+			if len(cands) >= maxChains || visits >= maxVisits {
+				return
+			}
+			visits++
+			if len(chain) == count {
+				addCandidate(chain)
+				return
+			}
+			for j := last + 1; j < len(parsed); j++ {
+				p := parsed[j]
+				gap := p.start - parsed[last].end
+				if gap < 0 || gap > 1 {
+					continue
+				}
+				if sameOnly && p.slot.AreaName != chain[0].AreaName {
+					continue
+				}
+				walk(append(chain, p.slot), j, sameOnly)
+			}
+		}
+		for i, p := range parsed {
+			walk([]venue.AreaSlot{p.slot}, i, true)
+		}
+		if rule.CourtPolicy.SameCourtMode != "require_same" {
+			for i, p := range parsed {
+				walk([]venue.AreaSlot{p.slot}, i, false)
+			}
+		}
+	}
+	if count == 1 || fallback {
+		for _, s := range avail {
+			addCandidate([]venue.AreaSlot{s})
 		}
 	}
 
@@ -397,6 +423,12 @@ func RankCandidates(candidates []Candidate, rulesByID map[string]config.WatchRul
 		}
 		ruleA := rulesByID[a.RuleID]
 		ruleB := rulesByID[b.RuleID]
+		// A complete chain must outrank every single fallback for this rule.
+		aFallback := ruleA.ConsecutiveHours > 1 && len(a.Slots) < ruleA.ConsecutiveHours
+		bFallback := ruleB.ConsecutiveHours > 1 && len(b.Slots) < ruleB.ConsecutiveHours
+		if aFallback != bFallback {
+			return !aFallback
+		}
 
 		// Keep same target time slot ahead of secondary time slots so if a chosen
 		// court at time T is unavailable, we fall back to sibling courts at time T first!

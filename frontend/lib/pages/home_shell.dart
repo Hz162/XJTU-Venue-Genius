@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../models/event_models.dart';
 import '../models/rule_models.dart';
 import '../models/venue_models.dart';
+import '../models/booking_slots.dart';
 import '../services/api_service.dart';
 import '../services/native_service.dart';
 import '../services/sse_service.dart';
@@ -87,7 +88,8 @@ class _HomeShellState extends State<HomeShell> {
       case 'engine_status':
         if (ev.data is Map) {
           final next = EngineStatus.fromJson(
-              Map<String, dynamic>.from(ev.data as Map));
+            Map<String, dynamic>.from(ev.data as Map),
+          );
           final activeChanged =
               next.activeRuleCount != _engineStatus.activeRuleCount;
           setState(() {
@@ -111,8 +113,9 @@ class _HomeShellState extends State<HomeShell> {
           _rulesRefreshSignal++;
         });
         if (ev.data is Map) {
-          final pay =
-              PayResult.fromJson(Map<String, dynamic>.from(ev.data as Map));
+          final pay = PayResult.fromJson(
+            Map<String, dynamic>.from(ev.data as Map),
+          );
           if (pay.passwordNeeded) {
             _triggerUserAlert(force: true);
             if (!_sliderDialogOpen &&
@@ -143,8 +146,9 @@ class _HomeShellState extends State<HomeShell> {
         break;
       case 'log':
         if (ev.data is Map) {
-          final entry =
-              LogEntry.fromJson(Map<String, dynamic>.from(ev.data as Map));
+          final entry = LogEntry.fromJson(
+            Map<String, dynamic>.from(ev.data as Map),
+          );
           final updated = [..._engineStatus.recentLogs, entry];
           if (updated.length > 120) {
             updated.removeRange(0, updated.length - 120);
@@ -158,6 +162,7 @@ class _HomeShellState extends State<HomeShell> {
               nextSprint: _engineStatus.nextSprint,
               pending: _engineStatus.pending,
               clockOffsetMs: _engineStatus.clockOffsetMs,
+              clockEstimate: _engineStatus.clockEstimate,
               hasMemoryPassword: _engineStatus.hasMemoryPassword,
               recentLogs: updated,
             );
@@ -167,17 +172,16 @@ class _HomeShellState extends State<HomeShell> {
       case 'match_ready':
         if (ev.data is Map && !_sliderDialogOpen) {
           final pb = PendingBooking.fromJson(
-              Map<String, dynamic>.from(ev.data as Map));
+            Map<String, dynamic>.from(ev.data as Map),
+          );
           _triggerUserAlert();
           _sliderDialogOpen = true;
           try {
             final res = await showDialog<BookingResult>(
               context: context,
               barrierDismissible: false,
-              builder: (_) => SliderCaptchaDialog(
-                api: widget.api,
-                initialPending: pb,
-              ),
+              builder: (_) =>
+                  SliderCaptchaDialog(api: widget.api, initialPending: pb),
             );
             if (res != null && res.success && mounted) {
               var pay = res.payment;
@@ -200,9 +204,9 @@ class _HomeShellState extends State<HomeShell> {
                   : (pay.success
                       ? '抢场并自动付款成功！订单号 ${res.orderId}'
                       : '抢场成功（订单号 ${res.orderId}），${pay.message}');
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text(toast)),
-              );
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(SnackBar(content: Text(toast)));
             }
           } finally {
             _sliderDialogOpen = false;
@@ -240,10 +244,7 @@ class _HomeShellState extends State<HomeShell> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(msg),
-            action: SnackBarAction(
-              label: '去登录',
-              onPressed: _doLogout,
-            ),
+            action: SnackBarAction(label: '去登录', onPressed: _doLogout),
           ),
         );
         break;
@@ -294,24 +295,6 @@ class _HomeShellState extends State<HomeShell> {
     return '${d.year}-$m-$day';
   }
 
-  static bool _isTwoConsecutiveHoursSameCourt(List<AreaSlot> selected) {
-    if (selected.length != 2) return false;
-    final c0 = selected[0].areaName.trim();
-    final c1 = selected[1].areaName.trim();
-    if (c0.isEmpty || c0 != c1) return false;
-    final hours = <List<int>>[];
-    for (final s in selected) {
-      final parts = s.timeSlot.split('-');
-      if (parts.length != 2) return false;
-      final sh = int.tryParse(parts[0].trim().split(':').first);
-      final eh = int.tryParse(parts[1].trim().split(':').first);
-      if (sh == null || eh == null) return false;
-      hours.add([sh, eh]);
-    }
-    hours.sort((a, b) => a[0].compareTo(b[0]));
-    return hours[1][0] == hours[0][1];
-  }
-
   void _quickCreateRule(Venue v, String date, List<AreaSlot> selected) {
     final times = selected.map((s) => s.timeSlot).toSet().toList()..sort();
     final courts = selected
@@ -324,8 +307,10 @@ class _HomeShellState extends State<HomeShell> {
     final advDay = (v.advanceDay <= 0 ? 4 : v.advanceDay).clamp(1, 14);
     final offsetDays = target != null ? target.difference(today).inDays : 0;
     final isUnreleased = offsetDays > advDay;
-    final isConsec2h =
-        (v.advanceNum >= 2 || v.advanceNum <= 0) && _isTwoConsecutiveHoursSameCourt(selected);
+    final isConsecutive = selected.length > 1 &&
+        (v.advanceNum <= 0 || selected.length <= v.advanceNum) &&
+        selected.map((s) => s.areaName.trim()).toSet().length == 1 &&
+        longestConsecutiveRun(times) == selected.length;
 
     String releaseDateStr = '';
     if (isUnreleased && target != null) {
@@ -346,14 +331,13 @@ class _HomeShellState extends State<HomeShell> {
         dateMode: 'fixed',
         fixedDate: date,
         relativeDays: advDay,
-        timeSlots:
-            times.isEmpty ? const ['18:00-19:00', '19:00-20:00'] : times,
-        consecutiveHours: isConsec2h ? 2 : 1,
-        fulfillAllTimeSlots: !isConsec2h,
+        timeSlots: times.isEmpty ? const ['18:00-19:00', '19:00-20:00'] : times,
+        consecutiveHours: isConsecutive ? selected.length : 1,
+        fulfillAllTimeSlots: !isConsecutive,
         courtPolicy: CourtPolicy(
           preferredCourts: courts,
           allowAnyFallback: true,
-          sameCourtMode: isConsec2h ? 'require_same' : 'prefer_same',
+          sameCourtMode: isConsecutive ? 'require_same' : 'prefer_same',
         ),
         mode: isUnreleased ? 'sprint' : 'watch',
         sprintConfig: isUnreleased
@@ -386,8 +370,11 @@ class _HomeShellState extends State<HomeShell> {
                   onPressed: () =>
                       setState(() => _sidebarExpanded = !_sidebarExpanded),
                 ),
-                const Icon(Icons.sports_tennis_rounded,
-                    size: 18, color: primaryColor),
+                const Icon(
+                  Icons.sports_tennis_rounded,
+                  size: 18,
+                  color: primaryColor,
+                ),
                 const SizedBox(width: 8),
                 const Text(
                   'XJTU Venue Genius',
@@ -400,8 +387,10 @@ class _HomeShellState extends State<HomeShell> {
               children: [
                 Container(
                   margin: const EdgeInsets.only(right: 10),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
                   decoration: BoxDecoration(
                     color: _engineStatus.isRunning
                         ? successColor.withValues(alpha: 0.12)
@@ -415,21 +404,25 @@ class _HomeShellState extends State<HomeShell> {
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
-                      color:
-                          _engineStatus.isRunning ? successColor : textMuted,
+                      color: _engineStatus.isRunning ? successColor : textMuted,
                     ),
                   ),
                 ),
                 if (_account.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.only(right: 8),
-                    child: Text(_account,
-                        style: const TextStyle(fontSize: 12, color: textMuted)),
+                    child: Text(
+                      _account,
+                      style: const TextStyle(fontSize: 12, color: textMuted),
+                    ),
                   ),
                 IconButton(
                   tooltip: '退出登录',
-                  icon: const Icon(Icons.logout_rounded,
-                      size: 17, color: textMuted),
+                  icon: const Icon(
+                    Icons.logout_rounded,
+                    size: 17,
+                    color: textMuted,
+                  ),
                   onPressed: _doLogout,
                 ),
               ],
@@ -486,8 +479,7 @@ class _HomeShellState extends State<HomeShell> {
                         api: widget.api,
                         engineStatus: _engineStatus,
                         settings: _settings,
-                        onSettingsChanged: (s) =>
-                            setState(() => _settings = s),
+                        onSettingsChanged: (s) => setState(() => _settings = s),
                         refreshSignal: _rulesRefreshSignal,
                         onStatusChanged: (st) =>
                             setState(() => _engineStatus = st),

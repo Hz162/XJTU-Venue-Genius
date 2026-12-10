@@ -34,14 +34,17 @@ var (
 )
 
 type Client struct {
-	mgr           *session.Manager
-	authSvc       *auth.Service
-	rootURL       string
-	baseURL       string
-	epochMu       sync.Mutex
-	captchaEpochs map[string]int64
-	payMu         sync.Mutex
-	payLocks      map[string]*sync.Mutex
+	mgr             *session.Manager
+	authSvc         *auth.Service
+	rootURL         string
+	baseURL         string
+	epochMu         sync.Mutex
+	captchaEpochs   map[string]int64
+	payMu           sync.Mutex
+	payLocks        map[string]*sync.Mutex
+	queryBudget     queryBudget
+	bookingLimitsMu sync.RWMutex
+	bookingLimits   map[int]int
 }
 
 func NewClient(mgr *session.Manager, authSvc *auth.Service, rootURL string) *Client {
@@ -150,6 +153,10 @@ func (c *Client) doAjaxGet(ctx context.Context, targetURL, referer string) (stri
 	var resp *resty.Response
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
+		release, budgetErr := c.queryBudget.acquire(ctx)
+		if budgetErr != nil {
+			return "", budgetErr
+		}
 		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		resp, err = c.mgr.Client().R().
 			SetContext(reqCtx).
@@ -157,6 +164,11 @@ func (c *Client) doAjaxGet(ctx context.Context, targetURL, referer string) (stri
 			SetHeader("X-Requested-With", "XMLHttpRequest").
 			Get(targetURL)
 		cancel()
+		limited := c.observeRateLimitResponse(resp)
+		release()
+		if limited != nil {
+			return "", limited
+		}
 		if err == nil || ctx.Err() != nil {
 			break
 		}
@@ -208,8 +220,8 @@ func (c *Client) FetchVenues(ctx context.Context) ([]Venue, error) {
 				advDay = 7
 			}
 			advNum := readInt(item, "advancenum")
-			if advNum <= 0 {
-				advNum = 8
+			if advNum < 0 {
+				advNum = 0
 			}
 			venues = append(venues, Venue{
 				ID:         id,
@@ -224,6 +236,13 @@ func (c *Client) FetchVenues(ctx context.Context) ([]Venue, error) {
 			break
 		}
 	}
+	limits := make(map[int]int, len(venues))
+	for _, venue := range venues {
+		limits[venue.ID] = venue.AdvanceNum
+	}
+	c.bookingLimitsMu.Lock()
+	c.bookingLimits = limits
+	c.bookingLimitsMu.Unlock()
 	return venues, nil
 }
 
@@ -672,22 +691,11 @@ func (c *Client) CancelOrder(ctx context.Context, orderID string) (*OrderActionR
 }
 
 func (c *Client) ProbeClockOffset(ctx context.Context) (time.Duration, error) {
-	t0 := time.Now()
-	resp, err := c.mgr.Client().R().SetContext(ctx).Head(c.baseURL + "/index.html")
+	estimate, err := c.ProbeClockEstimate(ctx)
 	if err != nil {
 		return 0, err
 	}
-	t1 := time.Now()
-	dateHdr := resp.Header().Get("Date")
-	if dateHdr == "" {
-		return 0, nil
-	}
-	serverTime, err := http.ParseTime(dateHdr)
-	if err != nil {
-		return 0, err
-	}
-	midpoint := t0.Add(t1.Sub(t0) / 2)
-	return serverTime.Sub(midpoint), nil
+	return time.Duration(estimate.OffsetMs) * time.Millisecond, nil
 }
 
 func parseOrder(item map[string]any) OrderInfo {

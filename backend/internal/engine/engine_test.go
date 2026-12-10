@@ -338,6 +338,7 @@ func TestEngine_SprintPreWarmMissingPasswordEmitsAuthExpired(t *testing.T) {
 	now := time.Date(2026, 12, 4, 7, 59, 10, 0, config.BeijingLoc)
 	api := newFakeAPI()
 	eng, store, _, bc := newTestEngine(t, api, func() time.Time { return now })
+	eng.api = &readinessAPI{fakeVenueAPI: api, probe: func(context.Context) error { return venue.ErrAuthExpired }}
 	_, _ = store.UpsertRule(config.WatchRule{
 		ID: "sprint-1", Enabled: true, Priority: 1, VenueID: 42, DateMode: "relative", RelativeDays: 2,
 		TimeSlots: []string{"18:00-19:00"}, ConsecutiveHours: 1, CourtPolicy: config.CourtPolicy{AllowAnyFallback: true}, Mode: "sprint",
@@ -881,5 +882,3 @@ func TestEngine_UnreleasedDateSprintWaitsQuietlyAndPinsTargetDateWhenConvertedTo
 		t.Fatalf("expected post-burst watch to stay pinned on 2026-12-12 across midnight, got %v", queriedDates)
 	}
 }
-
-

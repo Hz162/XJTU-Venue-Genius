@@ -31,6 +31,7 @@ class SprintConfig {
   final int burstSeconds;
   final int burstIntervalMs;
   final String afterBurst;
+  final int probeLeadMs;
 
   const SprintConfig({
     this.releaseTime = '08:00:00',
@@ -39,6 +40,7 @@ class SprintConfig {
     this.burstSeconds = 60,
     this.burstIntervalMs = 100,
     this.afterBurst = 'watch',
+    this.probeLeadMs = 1000,
   });
 
   factory SprintConfig.fromJson(Map<String, dynamic> j) => SprintConfig(
@@ -48,6 +50,7 @@ class SprintConfig {
         burstSeconds: (j['burstSeconds'] as num?)?.toInt() ?? 60,
         burstIntervalMs: (j['burstIntervalMs'] as num?)?.toInt() ?? 100,
         afterBurst: (j['afterBurst'] as String?) ?? 'watch',
+        probeLeadMs: (j['probeLeadMs'] as num?)?.toInt() ?? 1000,
       );
 
   Map<String, dynamic> toJson() => {
@@ -57,6 +60,7 @@ class SprintConfig {
         'burstSeconds': burstSeconds,
         'burstIntervalMs': burstIntervalMs,
         'afterBurst': afterBurst,
+        'probeLeadMs': probeLeadMs,
       };
 }
 
@@ -72,6 +76,7 @@ class WatchRule {
   final int relativeDays;
   final List<String> timeSlots;
   final int consecutiveHours;
+  final String consecutiveFallback;
   final bool fulfillAllTimeSlots;
   final List<String> fulfilledTimeSlots;
   final CourtPolicy courtPolicy;
@@ -91,6 +96,7 @@ class WatchRule {
     this.relativeDays = 2,
     this.timeSlots = const [],
     this.consecutiveHours = 1,
+    this.consecutiveFallback = 'none',
     this.fulfillAllTimeSlots = false,
     this.fulfilledTimeSlots = const [],
     this.courtPolicy = const CourtPolicy(),
@@ -113,16 +119,19 @@ class WatchRule {
             .map((e) => e.toString())
             .toList(),
         consecutiveHours: (j['consecutiveHours'] as num?)?.toInt() ?? 1,
+        consecutiveFallback: (j['consecutiveFallback'] as String?) ?? 'none',
         fulfillAllTimeSlots: (j['fulfillAllTimeSlots'] as bool?) ?? false,
         fulfilledTimeSlots: ((j['fulfilledTimeSlots'] as List?) ?? const [])
             .map((e) => e.toString())
             .toList(),
         courtPolicy: CourtPolicy.fromJson(
-            Map<String, dynamic>.from((j['courtPolicy'] as Map?) ?? const {})),
+          Map<String, dynamic>.from((j['courtPolicy'] as Map?) ?? const {}),
+        ),
         mode: (j['mode'] as String?) ?? 'watch',
         sprintConfig: j['sprintConfig'] != null
             ? SprintConfig.fromJson(
-                Map<String, dynamic>.from(j['sprintConfig'] as Map))
+                Map<String, dynamic>.from(j['sprintConfig'] as Map),
+              )
             : null,
         stopOnSuccess: (j['stopOnSuccess'] as bool?) ?? true,
       );
@@ -139,6 +148,7 @@ class WatchRule {
         'relativeDays': relativeDays,
         'timeSlots': timeSlots,
         'consecutiveHours': consecutiveHours,
+        'consecutiveFallback': consecutiveFallback,
         'fulfillAllTimeSlots': fulfillAllTimeSlots,
         if (fulfilledTimeSlots.isNotEmpty)
           'fulfilledTimeSlots': fulfilledTimeSlots,
@@ -160,6 +170,7 @@ class WatchRule {
         relativeDays: relativeDays,
         timeSlots: timeSlots,
         consecutiveHours: consecutiveHours,
+        consecutiveFallback: consecutiveFallback,
         fulfillAllTimeSlots: fulfillAllTimeSlots,
         fulfilledTimeSlots: fulfilledTimeSlots,
         courtPolicy: courtPolicy,
