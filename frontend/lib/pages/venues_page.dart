@@ -161,7 +161,7 @@ class _VenuesPageState extends State<VenuesPage> {
       _error = null;
     });
     try {
-      final list = await widget.api.listVenues();
+      final list = List<Venue>.of(await widget.api.listVenues());
       list.sort((a, b) {
         if (a.favorite != b.favorite) return a.favorite ? -1 : 1;
         return a.id.compareTo(b.id);
@@ -682,9 +682,22 @@ class _VenuesPageState extends State<VenuesPage> {
                         ? const Center(child: CircularProgressIndicator())
                         : _error != null
                             ? Center(
-                                child: Text(
-                                  _error!,
-                                  style: const TextStyle(color: dangerColor),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      _error!,
+                                      style:
+                                          const TextStyle(color: dangerColor),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    TextButton(
+                                      onPressed: _selectedVenue == null
+                                          ? _loadVenues
+                                          : _loadSlots,
+                                      child: const Text('重试'),
+                                    ),
+                                  ],
                                 ),
                               )
                             : _notice != null

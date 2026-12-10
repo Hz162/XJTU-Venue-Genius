@@ -9,6 +9,36 @@ import 'package:xjtu_venue_genius/pages/monitor_page.dart';
 import 'package:xjtu_venue_genius/services/api_service.dart';
 
 void main() {
+  testWidgets('venue notice does not hide saved monitoring rules',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final client = MockClient((req) async {
+      final Object response = switch (req.url.path) {
+        '/api/venues' => {'ok': false, 'notice': '场馆系统暂时维护'},
+        '/api/rules' => [
+            {'id': 'saved-rule', 'name': '保留的预约规则', 'venueId': 101}
+          ],
+        _ => <String, dynamic>{},
+      };
+      return http.Response(jsonEncode(response), 200,
+          headers: {'content-type': 'application/json; charset=utf-8'});
+    });
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: MonitorPage(
+          api: ApiService('http://test', client: client),
+          engineStatus: const EngineStatus(state: 'idle'),
+          onStatusChanged: (_) {},
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('保留的预约规则'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
       'MonitorPage shows rules, memory-password hint when false, and starts engine',
       (tester) async {
@@ -187,7 +217,8 @@ void main() {
     expect(putBodies[1]['autoSolveCaptcha'], isTrue);
   });
 
-  testWidgets('MonitorPage exposes auto-solve-toggle chip to toggle autoSolveCaptcha',
+  testWidgets(
+      'MonitorPage exposes auto-solve-toggle chip to toggle autoSolveCaptcha',
       (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -335,7 +366,8 @@ void main() {
 
     await tester.tap(find.byKey(const Key('pay-password-btn')));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byKey(const Key('pay-password-input')), '123456');
+    await tester.enterText(
+        find.byKey(const Key('pay-password-input')), '123456');
     await tester.tap(find.byKey(const Key('pay-password-confirm')));
     await tester.pumpAndSettle();
     expect(savedPin, '123456');

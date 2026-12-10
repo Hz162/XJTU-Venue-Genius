@@ -109,7 +109,8 @@ class _MonitorPageState extends State<MonitorPage> {
     try {
       final results = await Future.wait([
         widget.api.listRules(),
-        widget.api.listVenues(),
+        // A venue notice must not hide locally saved rules and settings.
+        widget.api.listVenues().catchError((_) => <Venue>[]),
         widget.api.getSettings(),
         widget.api.vaultStatus().catchError((_) => const VaultStatus()),
       ]);

@@ -9,6 +9,95 @@ import 'package:xjtu_venue_genius/pages/venues_page.dart';
 import 'package:xjtu_venue_genius/services/api_service.dart';
 
 void main() {
+  testWidgets('venue notice is shown and retry recovers the venue list', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    var venueRequests = 0;
+    final client = MockClient((req) async {
+      if (req.url.path == '/api/venues') {
+        venueRequests++;
+        return http.Response(
+          jsonEncode(venueRequests == 1
+              ? {'ok': false, 'notice': '场馆系统暂时维护', 'message': '场馆系统暂时维护'}
+              : [
+                  {'id': 101, 'name': '恢复后的场馆'}
+                ]),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      }
+      return http.Response('[]', 200);
+    });
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: VenuesPage(api: ApiService('http://test', client: client)),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('场馆系统暂时维护'), findsOneWidget);
+    expect(find.textContaining('Unsupported operation'), findsNothing);
+    await tester.tap(find.widgetWithText(TextButton, '重试'));
+    await tester.pumpAndSettle();
+    expect(find.text('恢复后的场馆'), findsOneWidget);
+    expect(find.text('场馆系统暂时维护'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('null venue response reports an error without sorting error', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final client = MockClient((_) async => http.Response('null', 200));
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: VenuesPage(api: ApiService('http://test', client: client)),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Unsupported operation'), findsNothing);
+    expect(find.text('场馆列表响应格式异常，请稍后重试'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('empty venue array renders the empty state', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final client = MockClient((_) async => http.Response('[]', 200));
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: VenuesPage(api: ApiService('http://test', client: client)),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('当天暂无开放时段'), findsOneWidget);
+    expect(find.textContaining('Unsupported operation'), findsNothing);
+    expect(find.text('重试'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('unexpected venue response reports a load error', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final client = MockClient((_) async => http.Response('{}', 200));
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: VenuesPage(api: ApiService('http://test', client: client)),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('场馆列表响应格式异常，请稍后重试'), findsOneWidget);
+    expect(find.textContaining('Unsupported operation'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('venue sidebar can resize within bounds and shows full names', (
     tester,
   ) async {

@@ -222,7 +222,15 @@ class ApiService {
   Future<List<Venue>> listVenues() async {
     final r = await _client.get(_uri('/api/venues'));
     final data = _decodeOrThrow(r);
-    if (data is! List) return const [];
+    if (data is! List) {
+      final message = data is Map ? data['notice'] ?? data['message'] : null;
+      throw ApiException(
+        r.statusCode,
+        message is String && message.trim().isNotEmpty
+            ? message
+            : '场馆列表响应格式异常，请稍后重试',
+      );
+    }
     return data
         .map((e) => Venue.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList();
@@ -235,7 +243,8 @@ class ApiService {
   }
 
   Future<SlotsResponse> fetchSlots(int venueId, String date) async {
-    final r = await _client.get(_uri('/api/venues/$venueId/slots', {'date': date}));
+    final r =
+        await _client.get(_uri('/api/venues/$venueId/slots', {'date': date}));
     final data = _decodeOrThrow(r);
     if (data is Map && data['notice'] != null) {
       return SlotsResponse(slots: const [], notice: data['notice'].toString());
@@ -366,8 +375,8 @@ class ApiService {
   }
 
   Future<OrderPage> listOrders({int page = 1, int pageSize = 20}) async {
-    final r = await _client.get(
-        _uri('/api/orders', {'page': '$page', 'pageSize': '$pageSize'}));
+    final r = await _client
+        .get(_uri('/api/orders', {'page': '$page', 'pageSize': '$pageSize'}));
     return OrderPage.fromJson(
         Map<String, dynamic>.from(_decodeOrThrow(r) as Map));
   }
