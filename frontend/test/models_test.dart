@@ -99,7 +99,9 @@ void main() {
     );
     final decodedMulti = WatchRule.fromJson(multiTimeRule.toJson());
     expect(decodedMulti.fulfillAllTimeSlots, isTrue);
-    expect(decodedMulti.fulfilledTimeSlots, ['08:00-09:00']);
+    expect(decodedMulti.fulfilledTimeSlots, isEmpty);
+    expect(multiTimeRule.copyWith(enabled: false).fulfilledTimeSlots,
+        ['08:00-09:00']);
   });
 
   test(

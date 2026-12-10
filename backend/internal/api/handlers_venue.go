@@ -28,6 +28,20 @@ func (s *Server) handleListVenues(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, venues)
 }
 
+func (s *Server) handleVenueBookingLimit(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的场馆 ID")
+		return
+	}
+	info, err := venue.ResolveBookingLimit(r.Context(), s.deps.Venue, id, r.URL.Query().Get("venueName"))
+	if err != nil {
+		writeVenueError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
 func (s *Server) handleToggleFavorite(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(chi.URLParam(r, "id"))
 	if err != nil || id <= 0 {
@@ -207,6 +221,12 @@ func (s *Server) handlePayOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeVenueError(w http.ResponseWriter, err error) {
+	var limited *venue.RateLimitError
+	if errors.As(err, &limited) {
+		w.Header().Set("Retry-After", strconv.FormatInt(max(1, int64((limited.RetryAfter+time.Second-1)/time.Second)), 10))
+		writeError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
 	if errors.Is(err, venue.ErrAuthExpired) {
 		writeError(w, http.StatusUnauthorized, err.Error())
 		return

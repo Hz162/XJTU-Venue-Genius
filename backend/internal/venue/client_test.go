@@ -167,9 +167,8 @@ func TestFetchSlots_LoginPreRedirectReturnsAuthExpired(t *testing.T) {
 
 func TestBuildBookingParam_StockIDKeyAreaIDValue(t *testing.T) {
 	slots := []AreaSlot{
-		{StockID: 101, AreaDetailID: 11},
-		{StockID: 101, AreaDetailID: 12},
-		{StockID: 102, AreaDetailID: 21},
+		{StockID: 101, AreaDetailID: 11, AreaName: "1号场", Date: "2026-12-11", TimeSlot: "18:01-19:00"},
+		{StockID: 102, AreaDetailID: 11, AreaName: "1号场", Date: "2026-12-11", TimeSlot: "19:01-20:00"},
 	}
 	raw, err := BuildBookingParam(42, slots)
 	if err != nil {
@@ -184,7 +183,7 @@ func TestBuildBookingParam_StockIDKeyAreaIDValue(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &got); err != nil {
 		t.Fatalf("unmarshal param failed: %v", err)
 	}
-	if got.StockDetail["101"] != "11,12" || got.StockDetail["102"] != "21" || got.Address != "42" {
+	if got.StockDetail["101"] != "11" || got.StockDetail["102"] != "11" || got.Address != "42" {
 		t.Fatalf("unexpected booking param: %s", raw)
 	}
 }

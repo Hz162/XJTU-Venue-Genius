@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import '../models/event_models.dart';
 import '../models/rule_models.dart';
 import '../models/venue_models.dart';
-import '../models/booking_slots.dart';
 import '../services/api_service.dart';
 import '../services/native_service.dart';
 import '../services/sse_service.dart';
@@ -91,7 +90,8 @@ class _HomeShellState extends State<HomeShell> {
             Map<String, dynamic>.from(ev.data as Map),
           );
           final activeChanged =
-              next.activeRuleCount != _engineStatus.activeRuleCount;
+              next.activeRuleCount != _engineStatus.activeRuleCount ||
+                  next.state != _engineStatus.state;
           setState(() {
             _engineStatus = next;
             if (activeChanged) _rulesRefreshSignal++;
@@ -99,6 +99,7 @@ class _HomeShellState extends State<HomeShell> {
         }
         break;
       case 'booking_result':
+      case 'rule_progress':
         setState(() {
           _rulesRefreshSignal++;
           _ordersRefreshSignal++;
@@ -307,10 +308,6 @@ class _HomeShellState extends State<HomeShell> {
     final advDay = (v.advanceDay <= 0 ? 4 : v.advanceDay).clamp(1, 14);
     final offsetDays = target != null ? target.difference(today).inDays : 0;
     final isUnreleased = offsetDays > advDay;
-    final isConsecutive = selected.length > 1 &&
-        (v.advanceNum <= 0 || selected.length <= v.advanceNum) &&
-        selected.map((s) => s.areaName.trim()).toSet().length == 1 &&
-        longestConsecutiveRun(times) == selected.length;
 
     String releaseDateStr = '';
     if (isUnreleased && target != null) {
@@ -332,12 +329,16 @@ class _HomeShellState extends State<HomeShell> {
         fixedDate: date,
         relativeDays: advDay,
         timeSlots: times.isEmpty ? const ['18:00-19:00', '19:00-20:00'] : times,
-        consecutiveHours: isConsecutive ? selected.length : 1,
-        fulfillAllTimeSlots: !isConsecutive,
+        consecutiveHours: 1,
+        fulfillAllTimeSlots: true,
+        bookingGoal: 'all',
+        allowPartialBooking: true,
+        minConsecutiveSlots: 1,
         courtPolicy: CourtPolicy(
           preferredCourts: courts,
           allowAnyFallback: true,
-          sameCourtMode: isConsecutive ? 'require_same' : 'prefer_same',
+          sameCourtMode: 'require_same',
+          fallbackScope: 'any',
         ),
         mode: isUnreleased ? 'sprint' : 'watch',
         sprintConfig: isUnreleased

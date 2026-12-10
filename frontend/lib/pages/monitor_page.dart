@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../models/event_models.dart';
 import '../models/rule_models.dart';
 import '../models/venue_models.dart';
+import '../models/booking_slots.dart';
 import '../services/api_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/pay_password_dialog.dart';
@@ -42,6 +43,7 @@ class _MonitorPageState extends State<MonitorPage> {
   bool _hasPayPassword = false;
   bool _loading = true;
   bool _togglingEngine = false;
+  String? _reconcilingRuleId;
   Timer? _countdownTicker;
   DateTime _now = DateTime.now();
 
@@ -140,8 +142,9 @@ class _MonitorPageState extends State<MonitorPage> {
       builder: (_) => RuleEditorDialog(
         venues: _venues,
         initialRule: initial,
-        loadSlots: (venueId, date) async =>
-            (await widget.api.fetchSlots(venueId, date)).slots,
+        loadSchedule: widget.api.fetchSlots,
+        loadNamedBookingLimit: (venueId, venueName) =>
+            widget.api.fetchBookingLimit(venueId, venueName: venueName),
       ),
     );
     if (result == null) return;
@@ -189,7 +192,65 @@ class _MonitorPageState extends State<MonitorPage> {
       await widget.api.deleteRule(r.id);
       if (!mounted) return;
       setState(() => _rules.removeWhere((e) => e.id == r.id));
-    } catch (_) {}
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('删除失败：$error')));
+      }
+    }
+  }
+
+  Future<void> _confirmRuleNoOrder(WatchRule rule) async {
+    if (_reconcilingRuleId != null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('确认本次提交没有生成订单'),
+        content: Text(
+          '请先在学校的订单页刷新并核对「${rule.name}」的日期、场地和时段。'
+          '只有确认本次未生成任何对应订单，才可以解除结果待确认状态。\n\n'
+          '程序会再查询一次；已知待付款订单不会被清除，须付款或取消后核对。'
+          '解除后仍需由你启动监控，不会立即重新下单。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('返回核对'),
+          ),
+          FilledButton(
+            key: const Key('confirm-no-order-submit'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('已核实，本次没有订单'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _reconcileRule(rule, confirmNoOrder: true);
+  }
+
+  Future<void> _reconcileRule(WatchRule rule,
+      {bool confirmNoOrder = false}) async {
+    if (_reconcilingRuleId != null) return;
+    setState(() => _reconcilingRuleId = rule.id);
+    try {
+      final updated = confirmNoOrder
+          ? await widget.api.confirmRuleNoOrder(rule.id)
+          : await widget.api.reconcileRule(rule.id);
+      if (!mounted) return;
+      setState(() {
+        _rules = _rules.map((r) => r.id == updated.id ? updated : r).toList();
+      });
+      final status = await widget.api.engineStatus();
+      if (mounted) widget.onStatusChanged(status);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('核对未完成：$error')));
+      }
+    } finally {
+      if (mounted) setState(() => _reconcilingRuleId = null);
+    }
   }
 
   Future<void> _toggleEngine() async {
@@ -559,6 +620,12 @@ class _MonitorPageState extends State<MonitorPage> {
                                 itemBuilder: (ctx, i) {
                                   final r = _rules[i];
                                   return _RuleTile(
+                                    onReconcile: _reconcilingRuleId == null
+                                        ? () => _reconcileRule(r)
+                                        : null,
+                                    onConfirmNoOrder: _reconcilingRuleId == null
+                                        ? () => _confirmRuleNoOrder(r)
+                                        : null,
                                     rule: r,
                                     onToggle: (v) => _toggleRule(r, v),
                                     onEdit: () => _openEditor(initial: r),
@@ -645,27 +712,47 @@ class _RuleTile extends StatelessWidget {
   final ValueChanged<bool> onToggle;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  final VoidCallback? onReconcile;
+  final VoidCallback? onConfirmNoOrder;
 
   const _RuleTile({
     required this.rule,
     required this.onToggle,
     required this.onEdit,
     required this.onDelete,
+    this.onReconcile,
+    this.onConfirmNoOrder,
   });
 
   @override
   Widget build(BuildContext context) {
     final isSprint = rule.mode == 'sprint';
-    final dateDesc =
-        rule.dateMode == 'fixed' ? rule.fixedDate : '+${rule.relativeDays}天';
+    final dateDesc = rule.progress?.targetDate.isNotEmpty == true
+        ? rule.progress!.targetDate
+        : rule.dateMode == 'fixed'
+            ? rule.fixedDate
+            : '+${rule.relativeDays}天';
+    final allRequired = rule.effectiveBookingGoal == 'all';
+    final progress = rule.progress;
+    final confirmedKeys = progress?.confirmedSlotKeys.toSet() ?? <String>{};
+    final missingSlots = rule.timeSlots
+        .where((slot) => !confirmedKeys.contains(normalizedSlotKey(slot)))
+        .toList();
+    final scope = switch (rule.courtPolicy.effectiveFallbackScope) {
+      'selected' => '仅限已选',
+      'same_category' => '可扩展到已识别同类',
+      _ => '允许本馆其他场地',
+    };
     final courtDesc = rule.courtPolicy.preferredCourts.isEmpty
         ? '任意场地'
-        : '${rule.courtPolicy.preferredCourts.join(' > ')}${rule.courtPolicy.allowAnyFallback ? '（允许兜底）' : '（仅限偏好）'}';
+        : '${rule.courtPolicy.preferredCourts.join(' > ')}（$scope）';
 
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Switch(value: rule.enabled, onChanged: onToggle),
+        Switch(
+            value: rule.enabled,
+            onChanged: progress?.isFinished == true ? null : onToggle),
         const SizedBox(width: 8),
         Expanded(
           child: Column(
@@ -691,17 +778,15 @@ class _RuleTile extends StatelessWidget {
                     isSprint ? warningColor : accentColor,
                   ),
                   _Tag(
-                    rule.consecutiveHours >= 2
-                        ? '连订 ${rule.consecutiveHours} 段${rule.consecutiveFallback == 'single' ? ' · 失败回退单段' : ''}'
-                        : '单时段',
+                    allRequired
+                        ? '全部 ${rule.timeSlots.length} 段都要'
+                        : '连订 ${rule.consecutiveHours} 段${rule.effectiveMinConsecutiveSlots < rule.consecutiveHours ? ' · 最低 ${rule.effectiveMinConsecutiveSlots} 段' : ''}',
                     primaryColor,
                   ),
-                  if (rule.fulfillAllTimeSlots && rule.timeSlots.length > 1)
+                  if (progress != null)
                     _Tag(
-                      rule.fulfilledTimeSlots.isEmpty
-                          ? '全时段满足 (${rule.timeSlots.length}场)'
-                          : '已抢 ${rule.fulfilledTimeSlots.length}/${rule.timeSlots.length} 时段',
-                      successColor,
+                      '${progress.stateLabel}${allRequired ? ' · 已确认 ${confirmedKeys.length}/${rule.timeSlots.length} 段' : ''}',
+                      progress.isComplete ? successColor : warningColor,
                     ),
                 ],
               ),
@@ -710,6 +795,41 @@ class _RuleTile extends StatelessWidget {
                 '${rule.venueName} · 日期 $dateDesc · 场地：$courtDesc',
                 style: const TextStyle(fontSize: 12, color: textMuted),
               ),
+              const SizedBox(height: 4),
+              Text(
+                allRequired
+                    ? '${rule.effectiveAllowPartialBooking ? '允许分单补齐' : '完整一单'} · ${rule.courtPolicy.sameCourtMode == 'require_same' ? '全程同场地' : '允许中途换场'} · 全部确认后结束'
+                    : '同场地一个连续方案即完成${rule.fallbackAfter.isEmpty ? '' : ' · ${rule.fallbackAfter} 后允许缩短'}',
+                style: const TextStyle(fontSize: 12, color: textMuted),
+              ),
+              if (progress != null) ...[
+                if (progress.lockedCourt.isNotEmpty)
+                  Text('已锁定场地：${progress.lockedCourt}',
+                      style:
+                          const TextStyle(fontSize: 12, color: primaryColor)),
+                if (allRequired && missingSlots.isNotEmpty)
+                  Text('尚未确认：${missingSlots.join('、')}',
+                      style:
+                          const TextStyle(fontSize: 12, color: warningColor)),
+                if (progress.state == 'awaiting_payment')
+                  const Text('请在订单页完成付款，再核对进度；待付款时段不会重复预约。',
+                      style: TextStyle(fontSize: 12, color: warningColor)),
+                if (progress.state == 'awaiting_confirmation')
+                  const Text('先核对订单结果。未确认之前暂停新提交，不自动重下单。',
+                      style: TextStyle(fontSize: 12, color: warningColor)),
+                TextButton.icon(
+                  onPressed: onReconcile,
+                  icon: const Icon(Icons.fact_check_outlined, size: 16),
+                  label: const Text('核对订单并更新进度'),
+                ),
+                if (progress.hasUnknownAttempt)
+                  TextButton.icon(
+                    key: Key('confirm-no-order-${rule.id}'),
+                    onPressed: onConfirmNoOrder,
+                    icon: const Icon(Icons.manage_search, size: 16),
+                    label: const Text('已核实没有对应订单'),
+                  ),
+              ],
               const SizedBox(height: 4),
               Wrap(
                 spacing: 4,

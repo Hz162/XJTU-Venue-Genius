@@ -41,6 +41,7 @@ type CourtPolicy struct {
 	PreferredCourts  []string `json:"preferredCourts"`
 	AllowAnyFallback bool     `json:"allowAnyFallback"`
 	SameCourtMode    string   `json:"sameCourtMode"`
+	FallbackScope    string   `json:"fallbackScope"`
 }
 
 type SprintConfig struct {
@@ -68,6 +69,11 @@ type WatchRule struct {
 	ConsecutiveFallback string        `json:"consecutiveFallback"`
 	FulfillAllTimeSlots bool          `json:"fulfillAllTimeSlots,omitempty"`
 	FulfilledTimeSlots  []string      `json:"fulfilledTimeSlots,omitempty"`
+	BookingGoal         string        `json:"bookingGoal"`
+	AllowPartialBooking bool          `json:"allowPartialBooking"`
+	MinConsecutiveSlots int           `json:"minConsecutiveSlots"`
+	FallbackAfter       string        `json:"fallbackAfter,omitempty"`
+	Progress            *RuleProgress `json:"progress,omitempty"`
 	CourtPolicy         CourtPolicy   `json:"courtPolicy"`
 	Mode                string        `json:"mode"`
 	SprintConfig        *SprintConfig `json:"sprintConfig,omitempty"`
@@ -115,6 +121,7 @@ func NormalizeSettings(s Settings) Settings {
 }
 
 func NormalizeRule(r WatchRule) (WatchRule, error) {
+	legacyGoal := strings.TrimSpace(r.BookingGoal) == ""
 	if r.VenueID <= 0 {
 		return r, fmt.Errorf("venueId 必须大于 0")
 	}
@@ -156,10 +163,11 @@ func NormalizeRule(r WatchRule) (WatchRule, error) {
 		if s == "" {
 			continue
 		}
-		if _, ok := seen[s]; ok {
+		key := NormalizeSlotKey(s)
+		if _, ok := seen[key]; ok {
 			continue
 		}
-		seen[s] = struct{}{}
+		seen[key] = struct{}{}
 		cleanedSlots = append(cleanedSlots, s)
 	}
 	r.TimeSlots = cleanedSlots
@@ -191,6 +199,9 @@ func NormalizeRule(r WatchRule) (WatchRule, error) {
 	case "prefer_same", "require_same", "allow_split":
 	default:
 		r.CourtPolicy.SameCourtMode = "prefer_same"
+	}
+	if err := normalizeBookingGoal(&r, legacyGoal); err != nil {
+		return r, err
 	}
 
 	if r.Mode != "sprint" {
@@ -281,6 +292,12 @@ func ResolveReleaseTime(cfg SprintConfig, now time.Time) (time.Time, error) {
 }
 
 func ResolveTargetDate(rule WatchRule, now time.Time) (string, error) {
+	if rule.Progress != nil {
+		if _, err := time.ParseInLocation("2006-01-02", rule.Progress.TargetDate, BeijingLoc); err != nil {
+			return "", fmt.Errorf("已有预约进度的日期不明确，请先核对订单后新建规则")
+		}
+		return rule.Progress.TargetDate, nil
+	}
 	if rule.DateMode == "fixed" {
 		if _, err := time.ParseInLocation("2006-01-02", rule.FixedDate, BeijingLoc); err != nil {
 			return "", fmt.Errorf("invalid fixedDate %q: %w", rule.FixedDate, err)
@@ -349,6 +366,9 @@ func Load(dir string) (*Store, error) {
 		loaded.Rules = []WatchRule{}
 	}
 	loaded.Settings = NormalizeSettings(loaded.Settings)
+	for i := range loaded.Rules {
+		migrateLoadedGoal(&loaded.Rules[i])
+	}
 	s.cfg = loaded
 	return s, nil
 }
@@ -371,6 +391,7 @@ func cloneConfig(c AppConfig) AppConfig {
 		rc := r
 		rc.TimeSlots = append([]string(nil), r.TimeSlots...)
 		rc.FulfilledTimeSlots = append([]string(nil), r.FulfilledTimeSlots...)
+		rc.Progress = CloneRuleProgress(r.Progress)
 		rc.CourtPolicy.PreferredCourts = append([]string(nil), r.CourtPolicy.PreferredCourts...)
 		if r.SprintConfig != nil {
 			sc := *r.SprintConfig
@@ -408,6 +429,9 @@ func (s *Store) persistLatest() error {
 }
 
 func (s *Store) UpsertRule(rule WatchRule) (WatchRule, error) {
+	// Runtime progress is server owned, never accepted from an editor payload.
+	rule.Progress = nil
+	rule.FulfilledTimeSlots = nil
 	norm, err := NormalizeRule(rule)
 	if err != nil {
 		return WatchRule{}, err
@@ -416,6 +440,19 @@ func (s *Store) UpsertRule(rule WatchRule) (WatchRule, error) {
 	replaced := false
 	for i := range s.cfg.Rules {
 		if s.cfg.Rules[i].ID == norm.ID {
+			previous := s.cfg.Rules[i]
+			if previous.Progress != nil {
+				if bookingTargetChanged(previous, norm) {
+					s.mu.Unlock()
+					return WatchRule{}, fmt.Errorf("已有预约进度，修改预约目标请新建规则；原有订单不会被取消")
+				}
+				if norm.Enabled && ProgressFinished(previous.Progress) {
+					s.mu.Unlock()
+					return WatchRule{}, fmt.Errorf("此预约任务已经结束，如需再次预约请新建规则")
+				}
+				norm.Progress = CloneRuleProgress(previous.Progress)
+				norm.FulfilledTimeSlots = append([]string(nil), previous.FulfilledTimeSlots...)
+			}
 			s.cfg.Rules[i] = norm
 			replaced = true
 			break
@@ -435,6 +472,14 @@ func (s *Store) DeleteRule(id string) error {
 	s.mu.Lock()
 	next := make([]WatchRule, 0, len(s.cfg.Rules))
 	for _, r := range s.cfg.Rules {
+		if r.ID == id && r.Progress != nil {
+			for _, o := range r.Progress.Orders {
+				if o.State != "confirmed" && o.State != "cancelled" {
+					s.mu.Unlock()
+					return fmt.Errorf("请先处理待支付或待确认订单并核对进度，再删除规则")
+				}
+			}
+		}
 		if r.ID != id {
 			next = append(next, r)
 		}
@@ -448,10 +493,11 @@ func (s *Store) SetRuleEnabled(id string, enabled bool) error {
 	s.mu.Lock()
 	for i := range s.cfg.Rules {
 		if s.cfg.Rules[i].ID == id {
-			s.cfg.Rules[i].Enabled = enabled
-			if enabled {
-				s.cfg.Rules[i].FulfilledTimeSlots = nil
+			if enabled && ProgressFinished(s.cfg.Rules[i].Progress) {
+				s.mu.Unlock()
+				return fmt.Errorf("此预约任务已经结束，如需再次预约请新建规则")
 			}
+			s.cfg.Rules[i].Enabled = enabled
 			break
 		}
 	}

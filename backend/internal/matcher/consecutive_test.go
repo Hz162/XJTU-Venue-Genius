@@ -18,8 +18,8 @@ func TestIncompleteConsecutiveChainsDoNotDelayFallback(t *testing.T) {
 	rule := config.WatchRule{ID: "r", VenueID: 42, ConsecutiveHours: 8, ConsecutiveFallback: "single", CourtPolicy: config.CourtPolicy{AllowAnyFallback: true, SameCourtMode: "prefer_same"}}
 	started := time.Now()
 	candidates := MatchRule(rule, "2026-12-05", slots, time.Date(2026, 12, 4, 0, 0, 0, 0, config.BeijingLoc), nil, 8)
-	if len(candidates) != 84 {
-		t.Fatalf("expected all singles, got %d", len(candidates))
+	if len(candidates) != 336 || len(candidates[0].Slots) != 7 {
+		t.Fatalf("expected all same-court groups of 1-7 slots, largest first, got %d", len(candidates))
 	}
 	if time.Since(started) > time.Second {
 		t.Fatal("incomplete chains delayed fallback")
@@ -46,12 +46,12 @@ func TestConsecutiveActualSlotsAndFallback(t *testing.T) {
 	}
 	rule.ConsecutiveFallback = "single"
 	got = MatchRule(rule, "2026-12-05", slots, now, nil, 4)
-	if len(got) != 4 || len(got[0].Slots) != 3 {
-		t.Fatalf("full chain must precede 3 fallback singles: %+v", got)
+	if len(got) != 6 || len(got[0].Slots) != 3 || len(got[1].Slots) != 2 {
+		t.Fatalf("full chain must precede shorter pairs and singles: %+v", got)
 	}
 	cooldown := map[string]time.Time{got[0].Key: now.Add(time.Minute)}
 	got = MatchRule(rule, "2026-12-05", slots, now, cooldown, 4)
-	if len(got) != 3 || len(got[0].Slots) != 1 {
+	if len(got) != 5 || len(got[0].Slots) != 2 {
 		t.Fatalf("failed chain should fall back: %+v", got)
 	}
 	rule.TimeSlots = []string{"18:00-18:30", "18:30-19:00", "19:01-20:00"}
@@ -74,8 +74,12 @@ func TestConsecutiveDoesNotJoinGapsOrCrossCourtsWhenRequired(t *testing.T) {
 		t.Fatal("must require same court")
 	}
 	rule.CourtPolicy.SameCourtMode = "allow_split"
+	if got := MatchRule(rule, "2026-12-05", slots, now, nil, 3); len(got) != 0 {
+		t.Fatal("cross-court goal must not yield one illegal multi-court order")
+	}
+	slots[2].AreaName = "1号场"
 	if got := MatchRule(rule, "2026-12-05", slots, now, nil, 3); len(got) != 1 || len(got[0].Slots) != 3 {
-		t.Fatal("multi-hour actual slots should join")
+		t.Fatal("same-court multi-hour actual slots should join")
 	}
 	slots[2].TimeSlot = "14:00-16:00"
 	if len(MatchRule(rule, "2026-12-05", slots, now, nil, 3)) != 0 {

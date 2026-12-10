@@ -31,6 +31,12 @@ class VenuesPage extends StatefulWidget {
 class _VenuesPageState extends State<VenuesPage> {
   List<Venue> _venues = [];
   Venue? _selectedVenue;
+  final Map<int, BookingLimitInfo> _bookingLimits = {};
+  BookingLimitInfo get _selectedLimit =>
+      _bookingLimits[_selectedVenue?.id] ??
+      (_selectedVenue == null
+          ? const BookingLimitInfo(venueId: 0)
+          : BookingLimitInfo.fromVenue(_selectedVenue!));
   String _selectedDate = _beijingDate(0);
   String _search = '';
   bool _loadingVenues = true;
@@ -172,6 +178,13 @@ class _VenuesPageState extends State<VenuesPage> {
         _loadingVenues = false;
         if (_selectedVenue == null && list.isNotEmpty) {
           _selectedVenue = list.first;
+        } else if (_selectedVenue != null) {
+          for (final venue in list) {
+            if (venue.id == _selectedVenue!.id) {
+              _selectedVenue = venue;
+              break;
+            }
+          }
         }
       });
       if (_selectedVenue != null) {
@@ -200,8 +213,14 @@ class _VenuesPageState extends State<VenuesPage> {
       _selectedSlots.clear();
     });
     try {
+      final limitFuture = widget.api
+          .fetchBookingLimit(v.id, venueName: v.name)
+          .catchError(
+              (_) => _bookingLimits[v.id] ?? BookingLimitInfo.fromVenue(v));
       final resp = await widget.api.fetchSlots(v.id, targetDate);
+      final limit = await limitFuture;
       if (!mounted || reqSeq != _slotLoadSeq) return;
+      if (limit.venueId == v.id) _bookingLimits[v.id] = limit;
       if (resp.slots.isNotEmpty) {
         _venueKnownTimes[v.id] =
             resp.slots.map((s) => s.timeSlot).toSet().toList()..sort();
@@ -219,10 +238,10 @@ class _VenuesPageState extends State<VenuesPage> {
       setState(() {
         if (unreleased && resp.slots.isEmpty) {
           _slots = _buildPreviewTemplateSlots(v, targetDate);
-          _notice = null;
+          _notice = resp.notice;
         } else {
           _slots = resp.slots;
-          _notice = unreleased ? null : resp.notice;
+          _notice = resp.notice;
         }
         _loadingSlots = false;
       });
@@ -231,7 +250,7 @@ class _VenuesPageState extends State<VenuesPage> {
       if (unreleased) {
         setState(() {
           _slots = _buildPreviewTemplateSlots(v, targetDate);
-          _notice = null;
+          _notice = '场馆查询失败：$e；下方仅为参考预选';
           _error = null;
           _loadingSlots = false;
         });
@@ -261,17 +280,19 @@ class _VenuesPageState extends State<VenuesPage> {
   }
 
   void _toggleSlot(AreaSlot slot) {
-    final maxNum = _selectedVenue?.advanceNum ?? 8;
+    final knownLimit = _selectedLimit.limit;
+    final maxNum = _selectedLimit.submissionLimit;
     setState(() {
       if (_selectedSlots.containsKey(slot.uniqueKey)) {
         _selectedSlots.remove(slot.uniqueKey);
       } else {
-        if (!_isSelectedDateUnreleased &&
-            maxNum > 0 &&
-            _selectedSlots.length >= maxNum) {
+        if (!_isSelectedDateUnreleased && _selectedSlots.length >= maxNum) {
           ScaffoldMessenger.of(
             context,
-          ).showSnackBar(SnackBar(content: Text('该场馆单次最多选择 $maxNum 个时段')));
+          ).showSnackBar(SnackBar(
+              content: Text(knownLimit > 0
+                  ? '该场馆单次最多选择 $maxNum 个时段'
+                  : '未取得上限，暂按单段提交；多时段需求可转为监控规则')));
           return;
         }
         _selectedSlots[slot.uniqueKey] = slot;
@@ -641,6 +662,18 @@ class _VenuesPageState extends State<VenuesPage> {
                       ],
                     ),
                   ),
+                  if (_selectedVenue != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                      child: Text(
+                        [
+                          _selectedLimit.description,
+                          _selectedLimit.provenance,
+                          _selectedLimit.notice,
+                        ].where((text) => text.isNotEmpty).join('\n'),
+                        style: const TextStyle(fontSize: 12, color: textMuted),
+                      ),
+                    ),
                   if (isUnreleased)
                     Container(
                       key: const Key('unreleased-date-banner'),

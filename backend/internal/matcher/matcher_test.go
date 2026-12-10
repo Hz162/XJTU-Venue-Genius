@@ -46,8 +46,8 @@ func TestMatchRule_Consecutive2HoursPreferSameCourt(t *testing.T) {
 	}
 
 	cands := MatchRule(rule, "2026-12-05", slots, now, nil, 4)
-	if len(cands) < 2 {
-		t.Fatalf("expected >= 2 candidates, got %d", len(cands))
+	if len(cands) != 1 {
+		t.Fatalf("expected only the legal same-court candidate, got %d", len(cands))
 	}
 	if !cands[0].SameCourt || cands[0].Slots[0].AreaName != "3号场" || cands[0].Slots[1].AreaName != "3号场" {
 		t.Fatalf("expected same-court 3号场 first, got %+v", cands[0])
@@ -290,4 +290,3 @@ func TestMatchRule_FulfillAllTimeSlotsSkipsCompletedAndTracksRemaining(t *testin
 		t.Fatal("expected HasRemainingTimeDemand=false once all time slots are fulfilled")
 	}
 }
-

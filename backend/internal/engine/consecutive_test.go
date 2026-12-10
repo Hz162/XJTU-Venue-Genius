@@ -25,6 +25,11 @@ func TestConsecutiveSubmissionFailureFallsBackAndContinuesRemainingDemand(t *tes
 		return &venue.BookingResult{Success: true, OrderID: "test"}, nil
 	}
 	e, store, _, _ := newTestEngine(t, api, func() time.Time { return now })
+	settings := store.Get().Settings
+	settings.AutoPay = true
+	if err := store.UpdateSettings(settings); err != nil {
+		t.Fatal(err)
+	}
 	_, err := store.UpsertRule(config.WatchRule{ID: "r", Enabled: true, VenueID: 42, Mode: "watch", DateMode: "fixed", FixedDate: "2026-12-05",
 		ConsecutiveHours: 3, ConsecutiveFallback: "single", FulfillAllTimeSlots: true, StopOnSuccess: true,
 		TimeSlots: []string{"18:00-18:30", "18:30-19:00", "19:01-20:00"}, CourtPolicy: config.CourtPolicy{AllowAnyFallback: true, SameCourtMode: "require_same"}})
@@ -37,8 +42,17 @@ func TestConsecutiveSubmissionFailureFallsBackAndContinuesRemainingDemand(t *tes
 		t.Fatalf("expected full chain first: %+v", first)
 	}
 	out, err := e.SubmitPendingBooking(context.Background(), first.PendingID, venue.SliderResult{})
-	if err != nil || out.NextPending == nil || len(out.NextPending.Slots) != 1 {
+	if err != nil || out.NextPending == nil || len(out.NextPending.Slots) != 2 {
 		t.Fatalf("fallback missing: %+v %v", out, err)
+	}
+	for attempts := 0; out.NextPending != nil && len(out.NextPending.Slots) > 1 && attempts < 4; attempts++ {
+		out, err = e.SubmitPendingBooking(context.Background(), out.NextPending.PendingID, venue.SliderResult{})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out.NextPending == nil || len(out.NextPending.Slots) != 1 {
+		t.Fatal("single fallback missing after larger candidates were taken")
 	}
 	_, err = e.SubmitPendingBooking(context.Background(), out.NextPending.PendingID, venue.SliderResult{})
 	if err != nil {
@@ -50,7 +64,7 @@ func TestConsecutiveSubmissionFailureFallsBackAndContinuesRemainingDemand(t *tes
 	}
 	e.runSingleTick(context.Background())
 	next := e.Status().Pending
-	if next == nil || len(next.Slots) != 1 || next.Slots[0].StockID == 1 {
+	if next == nil || len(next.Slots) == 0 || next.Slots[0].StockID == 1 {
 		t.Fatalf("must continue remaining single demand: %+v", next)
 	}
 }

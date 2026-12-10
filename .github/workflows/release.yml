@@ -100,12 +100,16 @@ jobs:
           flutter analyze
           flutter test
           flutter build windows --release
+      - name: Stage Windows C++ runtime
+        shell: pwsh
+        run: ./scripts/stage-windows-runtime.ps1
       - name: Bundle portable zip
         shell: pwsh
         run: |
           $bundle = "bundle"; mkdir $bundle
           Copy-Item "frontend\build\windows\x64\runner\Release\*" $bundle -Recurse
           Copy-Item "backend\xjtu-venue-genius.exe" $bundle
+          Copy-Item "XJTU-Venue-Genius-使用说明书.pdf" $bundle
           Compress-Archive -Path "$bundle\*" -DestinationPath "XJTU-Venue-Genius-windows-x64.zip"
       - name: Download Chinese ISL
         shell: pwsh
@@ -148,6 +152,7 @@ jobs:
           mkdir -p "$INSTALL_DIR" pkg/DEBIAN pkg/usr/share/applications pkg/usr/share/icons/hicolor/256x256/apps
           cp -r frontend/build/linux/x64/release/bundle/* "$INSTALL_DIR/"
           cp backend/xjtu-venue-genius "$INSTALL_DIR/"
+          cp "XJTU-Venue-Genius-使用说明书.pdf" "$INSTALL_DIR/"
           chmod +x "$INSTALL_DIR/xjtu_venue_genius" "$INSTALL_DIR/xjtu-venue-genius"
           cp frontend/linux/runner/resources/app_icon.png pkg/usr/share/icons/hicolor/256x256/apps/xjtu-venue-genius.png
           cat > pkg/usr/share/applications/xjtu-venue-genius.desktop << 'EOF'
@@ -221,6 +226,7 @@ jobs:
         run: |
           app="frontend/build/macos/Build/Products/Release/xjtu_venue_genius.app"
           cp backend/xjtu-venue-genius "$app/Contents/MacOS/"
+          cp "XJTU-Venue-Genius-使用说明书.pdf" "$app/Contents/Resources/"
           chmod +x "$app/Contents/MacOS/xjtu-venue-genius"
           mkdir dmg
           cp -r "$app" dmg/
@@ -255,6 +261,9 @@ jobs:
           find artifacts -type f -exec mv {} ./ \;
           rm -rf artifacts
           cp "XJTU-Venue-Genius-使用说明书.pdf" "XJTU-Venue-Genius-User-Manual.pdf"
+          sha256sum XJTU-Venue-Genius-windows-x64.zip XJTU-Venue-Genius-Setup-v*.exe \
+            XJTU-Venue-Genius-linux-x64.deb XJTU-Venue-Genius-linux-x64.tar.gz \
+            XJTU-Venue-Genius-macos.dmg XJTU-Venue-Genius-User-Manual.pdf > SHA256SUMS.txt
           ls -lh
 
       - name: Create/Update Release
@@ -268,6 +277,7 @@ jobs:
             XJTU-Venue-Genius-linux-x64.tar.gz
             XJTU-Venue-Genius-macos.dmg
             XJTU-Venue-Genius-User-Manual.pdf
+            SHA256SUMS.txt
           fail_on_unmatched_files: true
           body_path: RELEASE.md
 

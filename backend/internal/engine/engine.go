@@ -189,6 +189,15 @@ func (e *Engine) resolvePinnedSprintLocked(r config.WatchRule, now time.Time) (t
 		return time.Time{}, "", fmt.Errorf("missing sprintConfig")
 	}
 	key := sprintConfigKey(r)
+	if r.Progress != nil && r.Progress.SprintTiming != nil {
+		pinned, err := restoreSprintTiming(r)
+		if err != nil {
+			return time.Time{}, "", err
+		}
+		pinned.configKey = key
+		e.pinnedSprints[r.ID] = pinned
+		return pinned.releaseAt, pinned.targetDate, nil
+	}
 	if existing, ok := e.pinnedSprints[r.ID]; ok && existing.configKey == key {
 		if !existing.window.frozen {
 			existing.window = makeSprintWindow(existing.releaseAt, *r.SprintConfig, e.clockEstimate, now, e.store.Get().Settings.ClockSyncEnabled)
@@ -197,12 +206,17 @@ func (e *Engine) resolvePinnedSprintLocked(r config.WatchRule, now time.Time) (t
 		}
 		return existing.releaseAt, existing.targetDate, nil
 	}
-	rel, err := config.ResolveReleaseTime(*r.SprintConfig, now)
+	rel, err := resolveProgressRelease(r, now)
 	if err != nil {
 		return time.Time{}, "", err
 	}
 	var targetDate string
-	if r.DateMode == "fixed" {
+	if r.Progress != nil {
+		targetDate, err = config.ResolveTargetDate(r, now)
+		if err != nil {
+			return time.Time{}, "", err
+		}
+	} else if r.DateMode == "fixed" {
 		targetDate = r.FixedDate
 	} else {
 		anchor := time.Date(rel.Year(), rel.Month(), rel.Day(), 0, 0, 0, 0, config.BeijingLoc)
@@ -227,6 +241,10 @@ func (e *Engine) consecutiveNetErrors() int {
 
 func (e *Engine) Start() error {
 	e.mu.Lock()
+	if e.state == StateSubmitting || e.pendingReserved {
+		e.mu.Unlock()
+		return ErrBookingConflict
+	}
 	if e.running {
 		e.mu.Unlock()
 		return nil
@@ -234,6 +252,10 @@ func (e *Engine) Start() error {
 	cfg := e.store.Get()
 	enabledCount := 0
 	for _, r := range cfg.Rules {
+		if unsettledProgress(r) {
+			e.mu.Unlock()
+			return fmt.Errorf("请先核对待确认订单或完成付款，再启动监控")
+		}
 		if r.Enabled {
 			enabledCount++
 		}
@@ -282,6 +304,12 @@ func (e *Engine) Stop() {
 	}
 	e.running = false
 	e.pinnedSprints = make(map[string]pinnedSprint)
+	if e.state == StateSubmitting {
+		e.mu.Unlock()
+		e.appendLog("info", "已停止后续预约，正在等待当前提交结果")
+		e.publishStatus()
+		return
+	}
 	if e.pending != nil && e.pending.Source == "engine" {
 		e.clearPendingLocked()
 	}
@@ -334,6 +362,12 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 
 	cfg := e.store.Get()
 	now := e.now()
+	for _, r := range cfg.Rules {
+		if unsettledProgress(r) {
+			e.Stop()
+			return time.Second
+		}
+	}
 
 	var (
 		sprintProtectActive bool
@@ -346,7 +380,11 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 	)
 
 	for _, r := range cfg.Rules {
-		if !r.Enabled {
+		if !r.Enabled || completedProgress(r) {
+			continue
+		}
+		if date, err := config.ResolveTargetDate(r, now); err == nil && goalWindowEnded(r, date, now) {
+			e.expireRule(r, date)
 			continue
 		}
 		enabledCount++
@@ -375,7 +413,7 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 				_ = e.store.ConvertRuleToWatch(r.ID, targetDate)
 				e.appendLog("info", fmt.Sprintf("规则「%s」冲刺窗结束，已自动转为捡漏监控", r.Name))
 			} else {
-				_ = e.store.SetRuleEnabled(r.ID, false)
+				e.expireRule(r, targetDate)
 				e.appendLog("info", fmt.Sprintf("规则「%s」冲刺窗结束，已自动停用", r.Name))
 			}
 			continue
@@ -427,11 +465,14 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 
 	if !sprintProtectActive {
 		for _, r := range cfg.Rules {
-			if !r.Enabled || r.Mode == "sprint" {
+			if !r.Enabled || completedProgress(r) || r.Mode == "sprint" {
 				continue
 			}
 			tDate, err := config.ResolveTargetDate(r, now)
 			if err != nil {
+				continue
+			}
+			if goalWindowEnded(r, tDate, now) {
 				continue
 			}
 			dueEntries = append(dueEntries, activeRuleEntry{rule: r, targetDate: tDate, isSprint: false})
@@ -479,20 +520,20 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 		g.Go(func() error {
 			reqCtx, cancel := context.WithTimeout(gctx, 8*time.Second)
 			defer cancel()
-			limit := 0
-			if limits, ok := e.api.(interface {
-				EnsureBookingLimit(context.Context, int) (int, error)
-			}); ok {
-				var limitErr error
-				limit, limitErr = limits.EnsureBookingLimit(reqCtx, tk.venueID)
+			limit, limitErr := e.ensureBookingLimit(reqCtx, tk.venueID, targetMap[tk][0].rule.VenueName)
+			for _, entry := range targetMap[tk][1:] {
 				if limitErr != nil {
-					resMu.Lock()
-					results = append(results, fetchResult{key: tk, err: limitErr})
-					resMu.Unlock()
-					return nil
+					break
 				}
-			} else if limits, ok := e.api.(interface{ BookingLimit(int) int }); ok {
-				limit = limits.BookingLimit(tk.venueID)
+				otherLimit, err := e.ensureBookingLimit(reqCtx, tk.venueID, entry.rule.VenueName)
+				limitErr = err
+				limit = min(limit, otherLimit)
+			}
+			if limitErr != nil {
+				resMu.Lock()
+				results = append(results, fetchResult{key: tk, err: limitErr})
+				resMu.Unlock()
+				return nil
 			}
 			slots, err := e.api.FetchSlots(reqCtx, tk.venueID, tk.date, false)
 			resMu.Lock()
@@ -552,7 +593,8 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 			continue
 		}
 		for _, ent := range targetMap[r.key] {
-			cands := matcher.MatchRule(ent.rule, ent.targetDate, r.slots, now, cooldownSnapshot, r.limit)
+			available := unoccupiedSlots(cfg.Rules, r.key.venueID, r.key.date, r.slots)
+			cands := matcher.MatchRule(ent.rule, ent.targetDate, available, now, cooldownSnapshot, r.limit)
 			allCandidates = append(allCandidates, cands...)
 		}
 	}
@@ -610,6 +652,15 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 func (e *Engine) runPreWarm(ctx context.Context, rule config.WatchRule) {
 	e.checkSessionReady(ctx, rule, "early")
 	e.syncClockOffset(ctx)
+	if e.mgr != nil && e.mgr.IsLoggedIn() && e.MetadataRefreshAllowed() {
+		if refresher, ok := e.api.(interface{ RefreshMetadataIfDue(context.Context) error }); ok {
+			refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if err := refresher.RefreshMetadataIfDue(refreshCtx); err != nil {
+				e.appendLog("warn", fmt.Sprintf("场馆参数暂未更新：%v", err))
+			}
+		}
+	}
 }
 
 func (e *Engine) handleAuthExpired(ctx context.Context) {
@@ -768,15 +819,29 @@ func (e *Engine) autoGrabRankedCandidates(ctx context.Context, ranked []matcher.
 				return 300 * time.Millisecond
 			}
 
+			pb := &PendingBooking{Source: "engine", RuleID: cand.RuleID, RuleName: cand.RuleName, VenueID: cand.VenueID, VenueName: cand.VenueName, Date: cand.Date, Slots: append([]venue.AreaSlot(nil), cand.Slots...), TotalPrice: cand.TotalPrice}
+			if err := e.beginBookingAttempt(ctx, pb); err != nil {
+				releaseReservation()
+				e.appendLog("warn", err.Error())
+				return time.Second
+			}
 			res, err := e.api.SubmitBooking(ctx, cand.VenueID, cand.Slots, capData.ID, slider)
 			if err != nil {
 				releaseReservation()
 				if errors.Is(err, venue.ErrAuthExpired) {
+					if clearErr := e.clearRejectedAttempt(pb); clearErr != nil {
+						e.pauseUncertain(pb, clearErr.Error())
+						return time.Second
+					}
 					e.handleAuthExpired(ctx)
 					return 2 * time.Second
 				}
-				e.appendLog("warn", fmt.Sprintf("自动抢场提交异常: %v", err))
-				return 200 * time.Millisecond
+				e.pauseUncertain(pb, err.Error())
+				return time.Second
+			}
+			if res == nil {
+				e.pauseUncertain(pb, "服务器未返回预约结果")
+				return time.Second
 			}
 
 			if res.Success {
@@ -797,6 +862,12 @@ func (e *Engine) autoGrabRankedCandidates(ctx context.Context, ranked []matcher.
 				e.appendLog("info", fmt.Sprintf("极速自动解题通过 (x=%d)：%s %s %s", target260, cand.VenueName, cand.Date, slotDesc))
 				e.finalizeSuccessfulBooking(ctx, pb, res)
 				return 50 * time.Millisecond
+			}
+			if res.ErrorKind == venue.ErrKindCaptcha || res.ErrorKind == venue.ErrKindAccountBlock || res.ErrorKind == venue.ErrKindSlotTaken {
+				if err := e.clearRejectedAttempt(pb); err != nil {
+					e.pauseUncertain(pb, err.Error())
+					return time.Second
+				}
 			}
 
 			switch res.ErrorKind {
@@ -850,7 +921,7 @@ func (e *Engine) autoGrabRankedCandidates(ctx context.Context, ranked []matcher.
 				return 300 * time.Millisecond
 
 			default:
-				_ = e.lockCandidateWithReservation(ctx, cand, rest, res.Message)
+				e.pauseUncertain(pb, res.Message)
 				return 300 * time.Millisecond
 			}
 		}
@@ -873,6 +944,10 @@ func (e *Engine) armPendingTimerLocked(pendingID string) {
 
 func (e *Engine) expirePending(pendingID string) {
 	e.mu.Lock()
+	if e.state == StateSubmitting {
+		e.mu.Unlock()
+		return
+	}
 	if e.pending == nil || e.pending.PendingID != pendingID {
 		e.mu.Unlock()
 		return
@@ -914,7 +989,14 @@ func (e *Engine) PrepareManualBooking(ctx context.Context, venueID int, venueNam
 	e.pendingReserved = true
 	e.mu.Unlock()
 
-	capData, err := e.api.GenerateCaptcha(ctx, venueID)
+	limit, err := e.ensureBookingLimit(ctx, venueID, venueName)
+	if err == nil && len(slots) > limit {
+		err = fmt.Errorf("所选 %d 段超过场馆单笔连订上限 %d 段，请减少单笔时段", len(slots), limit)
+	}
+	var capData *venue.CaptchaData
+	if err == nil {
+		capData, err = e.api.GenerateCaptcha(ctx, venueID)
+	}
 	if err != nil {
 		e.mu.Lock()
 		e.pendingReserved = false
@@ -960,12 +1042,29 @@ func (e *Engine) PrepareManualBooking(ctx context.Context, venueID int, venueNam
 
 func (e *Engine) RefreshPendingCaptcha(ctx context.Context, pendingID string) (*PendingBooking, error) {
 	e.mu.Lock()
+	if e.state == StateSubmitting || e.pendingReserved {
+		e.mu.Unlock()
+		return nil, ErrBookingConflict
+	}
 	if e.pending == nil || e.pending.PendingID != pendingID {
 		e.mu.Unlock()
 		return nil, ErrPendingNotFound
 	}
 	venueID := e.pending.VenueID
+	e.pendingReserved = true
 	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		e.pendingReserved = false
+		if e.pending == nil {
+			if e.running {
+				e.state = StateRunning
+			} else {
+				e.state = StateIdle
+			}
+		}
+		e.mu.Unlock()
+	}()
 
 	capData, err := e.api.GenerateCaptcha(ctx, venueID)
 	if err != nil {
@@ -973,6 +1072,10 @@ func (e *Engine) RefreshPendingCaptcha(ctx context.Context, pendingID string) (*
 	}
 
 	e.mu.Lock()
+	if e.state == StateSubmitting {
+		e.mu.Unlock()
+		return nil, ErrBookingConflict
+	}
 	if e.pending == nil || e.pending.PendingID != pendingID {
 		e.mu.Unlock()
 		return nil, ErrPendingNotFound
@@ -988,6 +1091,10 @@ func (e *Engine) RefreshPendingCaptcha(ctx context.Context, pendingID string) (*
 
 func (e *Engine) SubmitPendingBooking(ctx context.Context, pendingID string, slider venue.SliderResult) (*SubmitOutcome, error) {
 	e.mu.Lock()
+	if e.state == StateSubmitting || e.pendingReserved {
+		e.mu.Unlock()
+		return nil, ErrBookingConflict
+	}
 	if e.pending == nil || e.pending.PendingID != pendingID {
 		e.mu.Unlock()
 		return nil, ErrPendingNotFound
@@ -996,23 +1103,50 @@ func (e *Engine) SubmitPendingBooking(ctx context.Context, pendingID string, sli
 	key := e.pendingKey
 	backups := append([]matcher.Candidate(nil), e.backups...)
 	e.state = StateSubmitting
+	if e.pendingTimer != nil {
+		e.pendingTimer.Stop()
+	}
 	e.mu.Unlock()
 
+	if err := e.beginBookingAttempt(ctx, pb); err != nil {
+		e.mu.Lock()
+		e.state = StateAwaitingCaptcha
+		e.armPendingTimerLocked(pendingID)
+		e.mu.Unlock()
+		return nil, err
+	}
 	res, err := e.api.SubmitBooking(ctx, pb.VenueID, pb.Slots, pb.Captcha.ID, slider)
 	if err != nil {
-		e.mu.Lock()
-		if e.pending != nil && e.pending.PendingID == pendingID {
-			e.state = StateAwaitingCaptcha
-		}
-		e.mu.Unlock()
 		if errors.Is(err, venue.ErrAuthExpired) {
+			if clearErr := e.clearRejectedAttempt(pb); clearErr != nil {
+				e.pauseUncertain(pb, clearErr.Error())
+				return nil, clearErr
+			}
 			e.handleAuthExpired(ctx)
+			e.mu.Lock()
+			if e.pending != nil {
+				e.state = StateAwaitingCaptcha
+				e.armPendingTimerLocked(pendingID)
+			}
+			e.mu.Unlock()
+		} else {
+			e.pauseUncertain(pb, err.Error())
 		}
 		return nil, err
+	}
+	if res == nil {
+		e.pauseUncertain(pb, "服务器未返回预约结果")
+		return nil, fmt.Errorf("预约结果待确认")
 	}
 
 	if res.Success {
 		return e.finalizeSuccessfulBooking(ctx, pb, res), nil
+	}
+	if res.ErrorKind == venue.ErrKindCaptcha || res.ErrorKind == venue.ErrKindAccountBlock || res.ErrorKind == venue.ErrKindSlotTaken {
+		if err := e.clearRejectedAttempt(pb); err != nil {
+			e.pauseUncertain(pb, err.Error())
+			return nil, err
+		}
 	}
 
 	switch res.ErrorKind {
@@ -1020,6 +1154,7 @@ func (e *Engine) SubmitPendingBooking(ctx context.Context, pendingID string, sli
 		e.mu.Lock()
 		if e.pending != nil && e.pending.PendingID == pendingID {
 			e.state = StateAwaitingCaptcha
+			e.armPendingTimerLocked(pendingID)
 		}
 		e.mu.Unlock()
 		e.appendLog("warn", fmt.Sprintf("滑块验证未通过：%s", res.Message))
@@ -1073,13 +1208,8 @@ func (e *Engine) SubmitPendingBooking(ctx context.Context, pendingID string, sli
 		return &SubmitOutcome{Result: res}, nil
 
 	default:
-		e.mu.Lock()
-		if e.pending != nil && e.pending.PendingID == pendingID {
-			e.state = StateAwaitingCaptcha
-		}
-		e.mu.Unlock()
-		e.appendLog("warn", fmt.Sprintf("下单返回未归类错误：%s", res.Message))
-		return &SubmitOutcome{Result: res}, nil
+		e.pauseUncertain(pb, res.Message)
+		return &SubmitOutcome{Result: res, EnginePaused: true}, nil
 	}
 }
 
@@ -1087,6 +1217,11 @@ func (e *Engine) finalizeSuccessfulBooking(ctx context.Context, pb *PendingBooki
 	e.appendLog("success", fmt.Sprintf("预订成功！订单号 %s（¥%.0f）", res.OrderID, res.Price))
 	e.broadcaster.Publish(Event{Type: "booking_result", Data: res})
 	outcome := &SubmitOutcome{Result: res}
+	if err := e.recordAcceptedAttempt(pb, res, false); err != nil {
+		e.pauseUncertain(pb, err.Error())
+		outcome.EnginePaused = true
+		return outcome
+	}
 
 	// Execute AutoPay BEFORE releasing StateSubmitting so Order 1 settles to status==1
 	// before the next tick submits Order 2 (preventing XJTU's unpaid-order block!).
@@ -1102,12 +1237,16 @@ func (e *Engine) finalizeSuccessfulBooking(ctx context.Context, pb *PendingBooki
 		}
 		e.appendLog("info", fmt.Sprintf("正在为订单 %s 执行一卡通自动付款...", res.OrderID))
 		payRes, payErr := e.api.PayOrder(ctx, res.OrderID, payPwd)
-		if payErr != nil {
+		if payErr != nil || payRes == nil {
+			message := "付款接口未返回明确结果，请在订单页核对"
+			if payErr != nil {
+				message = payErr.Error()
+			}
 			payRes = &venue.PayResult{
 				Success:    false,
 				OrderID:    res.OrderID,
 				ErrorKind:  "pay_error",
-				Message:    payErr.Error(),
+				Message:    message,
 				PaymentURL: res.PaymentURL,
 			}
 		}
@@ -1125,31 +1264,27 @@ func (e *Engine) finalizeSuccessfulBooking(ctx context.Context, pb *PendingBooki
 	}
 
 	if pb.Source == "engine" && pb.RuleID != "" {
-		var matchedRule *config.WatchRule
-		cfg := e.store.Get()
-		for i := range cfg.Rules {
-			if cfg.Rules[i].ID == pb.RuleID {
-				r := cfg.Rules[i]
-				matchedRule = &r
-				break
-			}
+		paid := outcome.Payment != nil && outcome.Payment.Success
+		if err := e.recordAcceptedAttempt(pb, res, paid); err != nil {
+			e.pauseUncertain(pb, err.Error())
+			outcome.EnginePaused = true
+			return outcome
 		}
-		if matchedRule != nil {
-			if matchedRule.FulfillAllTimeSlots {
-				bookedTimes := make([]string, 0, len(pb.Slots))
-				for _, s := range pb.Slots {
-					bookedTimes = append(bookedTimes, matcher.NormalizeTimeSlotKey(s.TimeSlot))
-				}
-				updatedRule, _ := e.store.RecordRuleFulfilledSlots(matchedRule.ID, bookedTimes)
-				if !matcher.HasRemainingTimeDemand(updatedRule) {
-					if updatedRule.StopOnSuccess {
-						_ = e.store.SetRuleEnabled(updatedRule.ID, false)
-					}
-				} else {
-					e.appendLog("info", fmt.Sprintf("规则「%s」已锁定标准化时段 %v，继续抢该规则其余时段需求...", matchedRule.Name, bookedTimes))
-				}
-			} else if matchedRule.StopOnSuccess {
-				_ = e.store.SetRuleEnabled(matchedRule.ID, false)
+		if !paid {
+			// A successful submission only reserves inventory. Confirm order
+			// status before marking completion or submitting another order.
+			rule, err := e.reconcileRuleOrders(ctx, pb.RuleID)
+			if err != nil || unsettledProgress(rule) {
+				e.mu.Lock()
+				e.pendingReserved = false
+				e.clearPendingLocked()
+				e.state = StateIdle
+				e.mu.Unlock()
+				e.Stop()
+				outcome.EnginePaused = true
+				e.appendLog("warn", "订单已提交，等待付款或订单状态确认；处理后核对进度再继续")
+				e.publishStatus()
+				return outcome
 			}
 		}
 	}
@@ -1186,6 +1321,10 @@ func (e *Engine) finalizeSuccessfulBooking(ctx context.Context, pb *PendingBooki
 
 func (e *Engine) SkipOrCancelPending(ctx context.Context, pendingID string, tryBackup bool) (*PendingBooking, error) {
 	e.mu.Lock()
+	if e.state == StateSubmitting || e.pendingReserved {
+		e.mu.Unlock()
+		return nil, ErrBookingConflict
+	}
 	if e.pending == nil || e.pending.PendingID != pendingID {
 		e.mu.Unlock()
 		return nil, ErrPendingNotFound

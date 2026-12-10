@@ -9,6 +9,72 @@ import 'package:xjtu_venue_genius/pages/monitor_page.dart';
 import 'package:xjtu_venue_genius/services/api_service.dart';
 
 void main() {
+  testWidgets('monitor counts confirmed slots and reconciles pending payment',
+      (tester) async {
+    tester.view.physicalSize = const Size(1400, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    var reconciled = false;
+    Map<String, dynamic> rule() => {
+          'id': 'r',
+          'name': '三段目标',
+          'venueId': 1,
+          'venueName': '球场',
+          'bookingGoal': 'all',
+          'allowPartialBooking': true,
+          'timeSlots': ['18:01-19:00', '19:01-20:00', '20:01-21:00'],
+          'progress': {
+            'targetDate': '2026-12-12',
+            'lockedCourt': '场地1',
+            'state': reconciled ? 'partial' : 'awaiting_payment',
+            'orders': [
+              {
+                'orderId': 'a',
+                'slotKeys': ['18:00-19:00'],
+                'court': '场地1',
+                'state': 'confirmed'
+              },
+              {
+                'orderId': 'b',
+                'slotKeys': ['19:00-20:00'],
+                'court': '场地1',
+                'state': reconciled ? 'confirmed' : 'pending_payment'
+              },
+            ],
+          },
+        };
+    final client = MockClient((req) async {
+      if (req.url.path == '/api/rules/r/reconcile') {
+        expect(req.method, 'POST');
+        reconciled = true;
+        return http.Response(jsonEncode(rule()), 200,
+            headers: {'content-type': 'application/json; charset=utf-8'});
+      }
+      final Object response = switch (req.url.path) {
+        '/api/rules' => [rule()],
+        '/api/venues' => [],
+        _ => <String, dynamic>{},
+      };
+      return http.Response(jsonEncode(response), 200,
+          headers: {'content-type': 'application/json; charset=utf-8'});
+    });
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: MonitorPage(
+      api: ApiService('http://test', client: client),
+      engineStatus: const EngineStatus(state: 'idle'),
+      onStatusChanged: (_) {},
+    ))));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已确认 1/3 段'), findsOneWidget);
+    expect(find.text('已锁定场地：场地1'), findsOneWidget);
+    await tester.tap(find.text('核对订单并更新进度'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已确认 2/3 段'), findsOneWidget);
+    expect(find.text('尚未确认：20:01-21:00'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('venue notice does not hide saved monitoring rules',
       (tester) async {
     tester.view.physicalSize = const Size(1280, 800);

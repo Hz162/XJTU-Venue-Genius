@@ -74,20 +74,24 @@ void main() {
       await tester.tap(find.text('打开'));
       await tester.pumpAndSettle();
       expect(find.text('08:00-09:00'), findsNothing);
-      await tester.ensureVisible(find.byKey(const Key('consecutive-count')));
-      await tester.tap(find.byKey(const Key('consecutive-count')));
+      final count = find.byKey(const ValueKey('consecutive-count-1-1'));
+      await tester.ensureVisible(count);
+      await tester.tap(count);
       await tester.pumpAndSettle();
       await tester.tap(find.text('连订 3 段').last);
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.byKey(const Key('consecutive-fallback')));
-      await tester.tap(find.byKey(const Key('consecutive-fallback')));
+      final minimum = find.byKey(const ValueKey('minimum-slots-3-3'));
+      await tester.ensureVisible(minimum);
+      await tester.tap(minimum);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('连订失败后尝试单段').last);
+      await tester.tap(find.text('1 段').last);
       await tester.pumpAndSettle();
       await tester.tap(find.text('保存规则'));
       await tester.pumpAndSettle();
       expect(saved?.consecutiveHours, 3);
       expect(saved?.consecutiveFallback, 'single');
+      expect(saved?.bookingGoal, 'any');
+      expect(saved?.minConsecutiveSlots, 1);
       expect(tester.takeException(), isNull);
     },
   );
@@ -126,7 +130,9 @@ void main() {
       expect(tester.getRect(find.text('编辑规则')), title);
       expect(tester.getRect(find.text('保存规则')), save);
       expect(save.bottom, lessThan(660));
-      expect(find.text('预订成功后自动停用此规则').hitTestable(), findsOneWidget);
+      await tester.ensureVisible(find.byKey(const Key('booking-summary')));
+      expect(find.byKey(const Key('booking-summary')).hitTestable(),
+          findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

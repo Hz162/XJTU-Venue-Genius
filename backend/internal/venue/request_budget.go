@@ -163,25 +163,3 @@ func (c *Client) observeRateLimitResponse(resp *resty.Response) *RateLimitError 
 	c.queryBudget.coolDown(delay)
 	return &RateLimitError{RetryAfter: delay, Message: message}
 }
-
-// BookingLimit returns the last successfully fetched limit; zero means unknown.
-func (c *Client) BookingLimit(venueID int) int {
-	c.bookingLimitsMu.RLock()
-	defer c.bookingLimitsMu.RUnlock()
-	return c.bookingLimits[venueID]
-}
-
-// EnsureBookingLimit also serves headless engine callers that never opened the
-// venue list. A supplied zero remains unknown rather than an invented limit.
-func (c *Client) EnsureBookingLimit(ctx context.Context, venueID int) (int, error) {
-	c.bookingLimitsMu.RLock()
-	limit, known := c.bookingLimits[venueID]
-	c.bookingLimitsMu.RUnlock()
-	if known {
-		return limit, nil
-	}
-	if _, err := c.FetchVenues(ctx); err != nil {
-		return 0, err
-	}
-	return c.BookingLimit(venueID), nil
-}

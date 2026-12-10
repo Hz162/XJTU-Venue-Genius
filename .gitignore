@@ -33,3 +33,7 @@ CLAUDE.md
 Thumbs.db
 .idea/
 .vscode/
+
+# Local build, review and rendered-document scratch files
+.tools/
+tmp/

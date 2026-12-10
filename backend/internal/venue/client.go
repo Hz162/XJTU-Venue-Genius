@@ -20,6 +20,7 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"xjtu-venue-genius/internal/auth"
+	"xjtu-venue-genius/internal/config"
 	"xjtu-venue-genius/internal/session"
 )
 
@@ -34,17 +35,25 @@ var (
 )
 
 type Client struct {
-	mgr             *session.Manager
-	authSvc         *auth.Service
-	rootURL         string
-	baseURL         string
-	epochMu         sync.Mutex
-	captchaEpochs   map[string]int64
-	payMu           sync.Mutex
-	payLocks        map[string]*sync.Mutex
-	queryBudget     queryBudget
-	bookingLimitsMu sync.RWMutex
-	bookingLimits   map[int]int
+	mgr                  *session.Manager
+	authSvc              *auth.Service
+	rootURL              string
+	baseURL              string
+	epochMu              sync.Mutex
+	captchaEpochs        map[string]int64
+	payMu                sync.Mutex
+	payLocks             map[string]*sync.Mutex
+	queryBudget          queryBudget
+	bookingLimitsMu      sync.RWMutex
+	metadata             map[int]metadataEntry
+	metadataNames        map[int]string
+	metadataPath         string
+	metadataNextRefresh  time.Time
+	metadataAllowed      func() bool
+	bookingLimitsEpoch   int64
+	bookingLimitsRetryAt time.Time
+	bookingLimitsError   error
+	bookingFlight        *catalogueFlight
 }
 
 func NewClient(mgr *session.Manager, authSvc *auth.Service, rootURL string) *Client {
@@ -178,6 +187,9 @@ func (c *Client) doAjaxGet(ctx context.Context, targetURL, referer string) (stri
 	}
 	raw := resp.Body()
 	finalURL := responseFinalURL(resp)
+	if resp.StatusCode() == http.StatusUnauthorized || resp.StatusCode() == http.StatusForbidden {
+		return "", ErrAuthExpired
+	}
 	if session.IsAuthFailureResponse(finalURL, raw) {
 		return "", ErrAuthExpired
 	}
@@ -195,6 +207,74 @@ func (c *Client) doAjaxGet(ctx context.Context, targetURL, referer string) (stri
 }
 
 func (c *Client) FetchVenues(ctx context.Context) ([]Venue, error) {
+	// One catalogue request is shared by all rules and metadata readers. Waiting
+	// callers remain cancellable and cannot form a 100 ms retry storm.
+	c.bookingLimitsMu.Lock()
+	c.resetBookingLimitsLocked()
+	if flight := c.bookingFlight; flight != nil {
+		c.bookingLimitsMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-flight.done:
+			if flight.epoch != c.mgr.LoginEpoch() {
+				return c.FetchVenues(ctx)
+			}
+			return append([]Venue(nil), flight.venues...), flight.err
+		}
+	}
+	flight := &catalogueFlight{done: make(chan struct{}), epoch: c.bookingLimitsEpoch}
+	c.bookingFlight = flight
+	epoch := c.bookingLimitsEpoch
+	c.bookingLimitsMu.Unlock()
+
+	venues, err := c.fetchVenues(ctx)
+	c.bookingLimitsMu.Lock()
+	defer c.bookingLimitsMu.Unlock()
+	c.resetBookingLimitsLocked()
+	if epoch != c.bookingLimitsEpoch {
+		// A login changed while this response was in flight: never attach its
+		// limits to the replacement session.
+		flight.err = ErrAuthExpired
+		c.bookingFlight = nil
+		close(flight.done)
+		return nil, ErrAuthExpired
+	}
+	previousRefresh := c.metadataNextRefresh
+	if err == nil {
+		c.mergeMetadataLocked(venues, time.Now())
+		for i := range venues {
+			info := c.bookingLimitLocked(venues[i].ID, venues[i].Name)
+			venues[i].AdvanceNum, venues[i].AdvanceNumSource = info.Limit, info.Source
+			venues[i].UpdatedAt, venues[i].HistoricalVenueName = info.UpdatedAt, info.HistoricalVenueName
+		}
+	} else {
+		c.metadataNextRefresh = time.Now().Add(metadataRetryAfter)
+		for id, entry := range c.metadata {
+			entry.live = false
+			c.metadata[id] = entry
+		}
+	}
+	c.bookingLimitsError = err
+	c.bookingLimitsRetryAt = time.Now().Add(bookingLimitRetryInterval)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		c.bookingLimitsRetryAt = time.Time{}
+		c.metadataNextRefresh = previousRefresh
+		// A caller's timeout is not a failure of the replacement caller/session.
+		c.bookingLimitsError = nil
+	}
+	var limited *RateLimitError
+	if errors.As(err, &limited) {
+		c.bookingLimitsRetryAt = time.Now().Add(max(minimumRateCooldown, limited.RetryAfter))
+		c.metadataNextRefresh = time.Now().Add(max(metadataRetryAfter, limited.RetryAfter))
+	}
+	flight.venues, flight.err = append([]Venue(nil), venues...), err
+	c.bookingFlight = nil
+	close(flight.done)
+	return venues, err
+}
+
+func (c *Client) fetchVenues(ctx context.Context) ([]Venue, error) {
 	venues := make([]Venue, 0, 16)
 	for page := 1; page <= 20; page++ {
 		u := fmt.Sprintf("%s/product/productData.html?page=%d&rows=%d&merccode=100001&remark=defaultProList",
@@ -219,10 +299,7 @@ func (c *Client) FetchVenues(ctx context.Context) ([]Venue, error) {
 			if advDay <= 0 {
 				advDay = 7
 			}
-			advNum := readInt(item, "advancenum")
-			if advNum < 0 {
-				advNum = 0
-			}
+			advNum := positiveBookingLimit(item["advancenum"])
 			venues = append(venues, Venue{
 				ID:         id,
 				Name:       fixLatin1GBK(readString(item, "name")),
@@ -235,14 +312,10 @@ func (c *Client) FetchVenues(ctx context.Context) ([]Venue, error) {
 		if len(items) < venuePageSize {
 			break
 		}
+		if page == 20 {
+			return nil, fmt.Errorf("场馆目录超过分页保护上限，本次参数未更新")
+		}
 	}
-	limits := make(map[int]int, len(venues))
-	for _, venue := range venues {
-		limits[venue.ID] = venue.AdvanceNum
-	}
-	c.bookingLimitsMu.Lock()
-	c.bookingLimits = limits
-	c.bookingLimitsMu.Unlock()
 	return venues, nil
 }
 
@@ -399,6 +472,25 @@ func (c *Client) GenerateCaptcha(ctx context.Context, serviceID int) (*CaptchaDa
 func BuildBookingParam(serviceID int, slots []AreaSlot) (string, error) {
 	if len(slots) == 0 {
 		return "", fmt.Errorf("请先选择时段")
+	}
+	if len(slots) > 1 {
+		ordered := append([]AreaSlot(nil), slots...)
+		sort.Slice(ordered, func(i, j int) bool {
+			a, _, _ := config.ParseSlotRange(ordered[i].TimeSlot)
+			b, _, _ := config.ParseSlotRange(ordered[j].TimeSlot)
+			return a < b
+		})
+		lastEnd := -1
+		for _, slot := range ordered {
+			if slot.AreaName != ordered[0].AreaName || slot.Date != ordered[0].Date {
+				return "", fmt.Errorf("单笔订单只支持同一日期、同一场地，请按规则分单预约")
+			}
+			start, end, ok := config.ParseSlotRange(slot.TimeSlot)
+			if !ok || (lastEnd >= 0 && (start < lastEnd || start-lastEnd > 1)) {
+				return "", fmt.Errorf("单笔订单只支持连续时段，请按规则分单预约")
+			}
+			lastEnd = end
+		}
 	}
 	stockDetail := make(map[string]string, len(slots))
 	for _, slot := range slots {

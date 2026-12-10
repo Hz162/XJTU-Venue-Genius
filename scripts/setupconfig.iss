@@ -1,5 +1,5 @@
 #define MyAppName "XJTU Venue Genius"
-#define MyAppVersion "1.1.1"
+#define MyAppVersion "1.2.1"
 #define MyAppPublisher "Hz"
 #define MyAppExeName "xjtu_venue_genius.exe"
 
@@ -30,12 +30,14 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\frontend\build\windows\x64\runner\Release\xjtu_venue_genius.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\frontend\build\windows\x64\runner\Release\flutter_windows.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\frontend\build\windows\x64\runner\Release\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\frontend\build\windows\x64\runner\Release\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\backend\xjtu-venue-genius.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\XJTU-Venue-Genius-使用说明书.pdf"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autoprograms}\{#MyAppName} 使用说明书"; Filename: "{app}\XJTU-Venue-Genius-使用说明书.pdf"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [UninstallDelete]

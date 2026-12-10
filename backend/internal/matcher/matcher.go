@@ -15,16 +15,17 @@ import (
 var rePureCourtNumber = regexp.MustCompile(`^(?:场地|球场|球台|场|台|#)?\s*0*([1-9][0-9]*)\s*(?:号场地|号球场|号球台|号场|号台|号)?$`)
 
 type Candidate struct {
-	RuleID     string           `json:"ruleId"`
-	RuleName   string           `json:"ruleName"`
-	Priority   int              `json:"priority"`
-	VenueID    int              `json:"venueId"`
-	VenueName  string           `json:"venueName"`
-	Date       string           `json:"date"`
-	Slots      []venue.AreaSlot `json:"slots"`
-	SameCourt  bool             `json:"sameCourt"`
-	TotalPrice float64          `json:"totalPrice"`
-	Key        string           `json:"key"`
+	RuleID       string           `json:"ruleId"`
+	RuleName     string           `json:"ruleName"`
+	Priority     int              `json:"priority"`
+	VenueID      int              `json:"venueId"`
+	VenueName    string           `json:"venueName"`
+	Date         string           `json:"date"`
+	Slots        []venue.AreaSlot `json:"slots"`
+	SameCourt    bool             `json:"sameCourt"`
+	TotalPrice   float64          `json:"totalPrice"`
+	Key          string           `json:"key"`
+	GoalCoverage int              `json:"-"`
 }
 
 func CandidateKey(venueID int, date string, slots []venue.AreaSlot) string {
@@ -105,47 +106,15 @@ func courtCategoryPrefix(name string) string {
 }
 
 func HasRemainingTimeDemand(rule config.WatchRule) bool {
-	fulfilled := make(map[string]struct{}, len(rule.FulfilledTimeSlots))
-	for _, ts := range rule.FulfilledTimeSlots {
-		if nk := NormalizeTimeSlotKey(ts); nk != "" {
-			fulfilled[nk] = struct{}{}
-		}
+	if config.ProgressFinished(rule.Progress) {
+		return false
 	}
-	if len(rule.TimeSlots) == 0 {
-		return len(fulfilled) == 0
+	occupied := occupiedTimeSlots(rule)
+	if config.EffectiveBookingGoal(rule) == "any" {
+		return len(occupied) == 0
 	}
-	rem := make([]string, 0, len(rule.TimeSlots))
-	for _, ts := range rule.TimeSlots {
-		nk := NormalizeTimeSlotKey(ts)
-		if nk == "" {
-			continue
-		}
-		if _, done := fulfilled[nk]; !done {
-			rem = append(rem, nk)
-		}
-	}
-	if rule.FulfillAllTimeSlots || rule.ConsecutiveHours <= 1 || rule.ConsecutiveFallback == "single" {
-		return len(rem) > 0
-	}
-	type rng struct{ s, e int }
-	parsed := make([]rng, 0, len(rem))
-	for _, ts := range rem {
-		st, en, ok := parseTimeRangeMinutes(ts)
-		if ok {
-			parsed = append(parsed, rng{st, en})
-		}
-	}
-	sort.Slice(parsed, func(i, j int) bool { return parsed[i].s < parsed[j].s })
-	lengths := make([]int, len(parsed))
-	for i := range parsed {
-		lengths[i] = 1
-		for j := 0; j < i; j++ {
-			gap := parsed[i].s - parsed[j].e
-			if gap >= 0 && gap <= 1 && lengths[j]+1 > lengths[i] {
-				lengths[i] = lengths[j] + 1
-			}
-		}
-		if lengths[i] >= rule.ConsecutiveHours {
+	for _, slot := range rule.TimeSlots {
+		if key := NormalizeTimeSlotKey(slot); key != "" && !occupied[key] {
 			return true
 		}
 	}
@@ -250,43 +219,121 @@ func MatchRule(
 	cooldown map[string]time.Time,
 	maxAdvanceNum int,
 ) []Candidate {
+	goal := config.EffectiveBookingGoal(rule)
+	if goal != "all" && goal != "any" {
+		return nil
+	}
+	if config.ProgressBlocksBooking(rule.Progress) {
+		return nil
+	}
+	if rule.Progress != nil && rule.Progress.TargetDate != date {
+		return nil
+	}
+
+	fulfilled := occupiedTimeSlots(rule)
+	_, normTime := buildTimeRankMaps(rule.TimeSlots)
+	remainingCount := 0
+	for key := range normTime {
+		if !fulfilled[key] {
+			remainingCount++
+		}
+	}
 	count := max(1, rule.ConsecutiveHours)
-	fullAllowed := maxAdvanceNum <= 0 || count <= maxAdvanceNum
-	fallback := count > 1 && rule.ConsecutiveFallback == "single"
-	if !fullAllowed && !fallback {
+	minimum := config.EffectiveMinConsecutiveSlots(rule)
+	if goal == "all" {
+		if len(normTime) == 0 || remainingCount == 0 {
+			return nil
+		}
+		count = remainingCount
+		minimum = count
+		if config.AllowsPartialBooking(rule) {
+			minimum = 1
+		}
+	} else {
+		if len(fulfilled) > 0 {
+			return nil
+		} // A single-group goal is never a repeat order.
+		if minimum < 1 || minimum > count {
+			return nil
+		}
+		if strings.TrimSpace(rule.FallbackAfter) != "" {
+			at, err := time.ParseInLocation("2006-01-02 15:04:05", rule.FallbackAfter, config.BeijingLoc)
+			if err != nil {
+				return nil
+			}
+			if now.Before(at) {
+				minimum = count
+			}
+		}
+	}
+	if maxAdvanceNum > 0 {
+		count = min(count, maxAdvanceNum)
+	}
+	count = min(count, len(slots))
+	if count < minimum {
 		return nil
 	}
 
 	courtless := isCourtlessVenue(slots)
-	exactTime, normTime := buildTimeRankMaps(rule.TimeSlots)
+	exactTime, _ := buildTimeRankMaps(rule.TimeSlots)
 	exactCourt, canonCourt := buildCourtRankMaps(rule.CourtPolicy.PreferredCourts)
-
-	fulfilled := make(map[string]struct{}, len(rule.FulfilledTimeSlots))
-	if rule.FulfillAllTimeSlots {
-		for _, ts := range rule.FulfilledTimeSlots {
-			if nk := NormalizeTimeSlotKey(ts); nk != "" {
-				fulfilled[nk] = struct{}{}
-			}
+	scope := config.EffectiveFallbackScope(rule.CourtPolicy)
+	categories := make(map[string]bool)
+	for _, name := range rule.CourtPolicy.PreferredCourts {
+		if category := knownCourtCategory(name); category != "" {
+			categories[category] = true
 		}
 	}
-
-	courtAllowed := func(areaName string) bool {
-		if courtless || len(exactCourt) == 0 || rule.CourtPolicy.AllowAnyFallback {
-			return true
-		}
-		_, ok := lookupCourtRank(areaName, exactCourt, canonCourt)
-		return ok
-	}
-
-	avail := make([]venue.AreaSlot, 0, len(slots))
-	for _, s := range slots {
-		if !s.IsAvailable() || s.HasEnded(now) {
-			continue
-		}
-		if len(fulfilled) > 0 {
-			if _, done := fulfilled[NormalizeTimeSlotKey(s.TimeSlot)]; done {
+	lockedCourt := ""
+	if rule.Progress != nil && !config.AllowsCourtChange(rule) {
+		lockedCourt = rule.Progress.LockedCourt
+		for _, order := range rule.Progress.Orders {
+			if order.State == "cancelled" {
 				continue
 			}
+			if !courtless && order.Court == "" {
+				return nil // Old progress cannot authorize a guessed court switch.
+			}
+			if lockedCourt == "" {
+				lockedCourt = order.Court
+			} else if canonicalCourtKey(lockedCourt) != canonicalCourtKey(order.Court) {
+				return nil
+			}
+		}
+	}
+	courtAllowed := func(name string) bool {
+		if courtless {
+			return true
+		}
+		if lockedCourt != "" && canonicalCourtKey(name) != canonicalCourtKey(lockedCourt) {
+			return false
+		}
+		if _, selected := lookupCourtRank(name, exactCourt, canonCourt); selected {
+			return true
+		}
+		switch scope {
+		case "any":
+			return true
+		case "same_category":
+			return categories[knownCourtCategory(name)] && knownCourtCategory(name) != ""
+		default:
+			return false
+		}
+	}
+
+	type parsedSlot struct {
+		slot       venue.AreaSlot
+		start, end int
+	}
+	byCourt := make(map[string][]parsedSlot)
+	seenSlots := make(map[string]bool)
+	for _, s := range slots {
+		if !s.IsAvailable() || s.HasEnded(now) || (s.Date != "" && s.Date != date) {
+			continue
+		}
+		key := NormalizeTimeSlotKey(s.TimeSlot)
+		if fulfilled[key] {
+			continue
 		}
 		if len(exactTime) > 0 {
 			if _, ok := lookupTimeRank(s.TimeSlot, exactTime, normTime); !ok {
@@ -296,122 +343,128 @@ func MatchRule(
 		if !courtAllowed(s.AreaName) {
 			continue
 		}
-		avail = append(avail, s)
-	}
-	if len(avail) == 0 {
-		return nil
-	}
-
-	inCooldown := func(key string) bool {
-		if len(cooldown) == 0 {
-			return false
+		start, end, ok := config.ParseSlotRange(s.TimeSlot)
+		if !ok {
+			continue
 		}
-		exp, ok := cooldown[key]
-		return ok && exp.After(now)
-	}
-
-	cands := make([]Candidate, 0)
-	seenKeys := make(map[string]struct{})
-	addCandidate := func(chain []venue.AreaSlot) {
-		key := CandidateKey(rule.VenueID, date, chain)
-		if _, duplicate := seenKeys[key]; duplicate || inCooldown(key) {
-			return
+		court := canonicalCourtKey(s.AreaName)
+		if courtless {
+			court = ""
 		}
-		seenKeys[key] = struct{}{}
-		sameCourt, price := true, 0.0
-		for _, s := range chain {
-			price += s.Price
-			if s.AreaName != chain[0].AreaName {
-				sameCourt = false
-			}
+		dedupe := court + "|" + key
+		if seenSlots[dedupe] {
+			continue
 		}
-		cands = append(cands, Candidate{
-			RuleID: rule.ID, RuleName: rule.Name, Priority: rule.Priority,
-			VenueID: rule.VenueID, VenueName: rule.VenueName, Date: date,
-			Slots: append([]venue.AreaSlot(nil), chain...), SameCourt: sameCourt,
-			TotalPrice: price, Key: key,
-		})
-	}
-	if count > 1 && fullAllowed {
-		type parsedSlot struct {
-			slot       venue.AreaSlot
-			start, end int
-		}
-		parsed := make([]parsedSlot, 0, len(avail))
-		for _, s := range avail {
-			st, en, ok := parseTimeRangeMinutes(s.TimeSlot)
-			if ok && en > st {
-				parsed = append(parsed, parsedSlot{s, st, en})
-			}
-		}
-		sort.SliceStable(parsed, func(i, j int) bool { return parsed[i].start < parsed[j].start })
-		// Prune incomplete paths before enumeration. During release a single
-		// missing segment otherwise expands courts^segments paths with no result.
-		remaining := make([]int, len(parsed))
-		sameRemaining := make([]int, len(parsed))
-		for i := len(parsed) - 1; i >= 0; i-- {
-			remaining[i], sameRemaining[i] = 1, 1
-			for j := i + 1; j < len(parsed); j++ {
-				gap := parsed[j].start - parsed[i].end
-				if gap < 0 || gap > 1 {
-					continue
-				}
-				remaining[i] = max(remaining[i], 1+remaining[j])
-				if parsed[j].slot.AreaName == parsed[i].slot.AreaName {
-					sameRemaining[i] = max(sameRemaining[i], 1+sameRemaining[j])
-				}
-			}
-		}
-		// Cap combinatorial growth across many courts. Same-court chains are
-		// enumerated first and fallback singles remain available after the cap.
-		const maxChains = 4096
-		const maxVisits = 20000
-		visits := 0
-		var walk func([]venue.AreaSlot, int, bool)
-		walk = func(chain []venue.AreaSlot, last int, sameOnly bool) {
-			availableLength := remaining[last]
-			if sameOnly {
-				availableLength = sameRemaining[last]
-			}
-			if len(chain)-1+availableLength < count {
-				return
-			}
-			if len(cands) >= maxChains || visits >= maxVisits {
-				return
-			}
-			visits++
-			if len(chain) == count {
-				addCandidate(chain)
-				return
-			}
-			for j := last + 1; j < len(parsed); j++ {
-				p := parsed[j]
-				gap := p.start - parsed[last].end
-				if gap < 0 || gap > 1 {
-					continue
-				}
-				if sameOnly && p.slot.AreaName != chain[0].AreaName {
-					continue
-				}
-				walk(append(chain, p.slot), j, sameOnly)
-			}
-		}
-		for i, p := range parsed {
-			walk([]venue.AreaSlot{p.slot}, i, true)
-		}
-		if rule.CourtPolicy.SameCourtMode != "require_same" {
-			for i, p := range parsed {
-				walk([]venue.AreaSlot{p.slot}, i, false)
-			}
-		}
-	}
-	if count == 1 || fallback {
-		for _, s := range avail {
-			addCandidate([]venue.AreaSlot{s})
-		}
+		seenSlots[dedupe] = true
+		byCourt[court] = append(byCourt[court], parsedSlot{s, start, end})
 	}
 
-	return RankCandidates(cands, map[string]config.WatchRule{rule.ID: rule})
+	courtKeys := make([]string, 0, len(byCourt))
+	for court := range byCourt {
+		courtKeys = append(courtKeys, court)
+	}
+	sort.Strings(courtKeys)
+	candidates := make([]Candidate, 0)
+	seenCandidates := make(map[string]bool)
+	const maxCandidates = 4096
+	const maxVisits = 20000
+	visits := 0
+	// Enumerate longer orders first so the bounded search never fills up with
+	// fallback singles before considering a complete same-court solution.
+	for wanted := count; wanted >= minimum; wanted-- {
+		for _, court := range courtKeys {
+			list := byCourt[court]
+			sort.SliceStable(list, func(i, j int) bool { return list[i].start < list[j].start })
+			remaining := make([]int, len(list))
+			for i := len(list) - 1; i >= 0; i-- {
+				remaining[i] = 1
+				for j := i + 1; j < len(list); j++ {
+					gap := list[j].start - list[i].end
+					if gap >= 0 && gap <= 1 {
+						remaining[i] = max(remaining[i], 1+remaining[j])
+					}
+				}
+			}
+			var walk func([]venue.AreaSlot, int)
+			walk = func(chain []venue.AreaSlot, last int) {
+				if len(chain)-1+remaining[last] < wanted || len(candidates) >= maxCandidates || visits >= maxVisits {
+					return
+				}
+				visits++
+				if len(chain) == wanted {
+					key := CandidateKey(rule.VenueID, date, chain)
+					if seenCandidates[key] || cooldown[key].After(now) {
+						return
+					}
+					seenCandidates[key] = true
+					price := 0.0
+					for _, s := range chain {
+						price += s.Price
+					}
+					coverage := len(chain)
+					if goal == "all" && !config.AllowsCourtChange(rule) {
+						coverage = len(list)
+					}
+					candidates = append(candidates, Candidate{RuleID: rule.ID, RuleName: rule.Name, Priority: rule.Priority, VenueID: rule.VenueID, VenueName: rule.VenueName, Date: date, Slots: append([]venue.AreaSlot(nil), chain...), SameCourt: true, TotalPrice: price, Key: key, GoalCoverage: coverage})
+					return
+				}
+				for next := last + 1; next < len(list); next++ {
+					gap := list[next].start - list[last].end
+					if gap >= 0 && gap <= 1 {
+						walk(append(chain, list[next].slot), next)
+					}
+				}
+			}
+			for i, s := range list {
+				walk([]venue.AreaSlot{s.slot}, i)
+			}
+		}
+	}
+	return RankCandidates(candidates, map[string]config.WatchRule{rule.ID: rule})
+}
+
+// Bare court numbers and generic labels contain no trustworthy category.
+// Only a non-generic explicit name prefix can authorize same-category fallback.
+func knownCourtCategory(name string) string {
+	name = strings.TrimSpace(name)
+	if rePureCourtNumber.MatchString(name) {
+		return ""
+	}
+	index := -1
+	for i, r := range name {
+		if r >= '0' && r <= '9' {
+			index = i
+			break
+		}
+	}
+	if index <= 0 {
+		return ""
+	}
+	prefix := strings.ToLower(strings.TrimSpace(name[:index]))
+	switch prefix {
+	case "场地", "球场", "球台", "场", "台", "#":
+		return ""
+	}
+	return prefix
+}
+
+func occupiedTimeSlots(rule config.WatchRule) map[string]bool {
+	occupied := make(map[string]bool)
+	if rule.Progress != nil {
+		for _, order := range rule.Progress.Orders {
+			if order.State == "confirmed" || order.State == "pending_payment" {
+				for _, key := range order.SlotKeys {
+					occupied[NormalizeTimeSlotKey(key)] = true
+				}
+			}
+		}
+	} else {
+		for _, key := range rule.FulfilledTimeSlots {
+			occupied[NormalizeTimeSlotKey(key)] = true
+		}
+	}
+	delete(occupied, "")
+	return occupied
 }
 
 func RankCandidates(candidates []Candidate, rulesByID map[string]config.WatchRule) []Candidate {
@@ -423,17 +476,35 @@ func RankCandidates(candidates []Candidate, rulesByID map[string]config.WatchRul
 		}
 		ruleA := rulesByID[a.RuleID]
 		ruleB := rulesByID[b.RuleID]
-		// A complete chain must outrank every single fallback for this rule.
-		aFallback := ruleA.ConsecutiveHours > 1 && len(a.Slots) < ruleA.ConsecutiveHours
-		bFallback := ruleB.ConsecutiveHours > 1 && len(b.Slots) < ruleB.ConsecutiveHours
-		if aFallback != bFallback {
-			return !aFallback
+		// More of the goal must win before time/court preferences. For a strict
+		// same-court all-goal, prefer a court that can cover more total demand,
+		// even when the venue forces that demand into several legal orders.
+		aCoverage, bCoverage := a.GoalCoverage, b.GoalCoverage
+		if aCoverage == 0 {
+			aCoverage = len(a.Slots)
+		}
+		if bCoverage == 0 {
+			bCoverage = len(b.Slots)
+		}
+		if aCoverage != bCoverage {
+			return aCoverage > bCoverage
+		}
+		if len(a.Slots) != len(b.Slots) {
+			return len(a.Slots) > len(b.Slots)
+		}
+
+		// With equal coverage, keep using the last confirmed court when it is
+		// available. Candidate generation already enforces the hard court scope.
+		aContinues := continuesConfirmedCourt(a, ruleA)
+		bContinues := continuesConfirmedCourt(b, ruleB)
+		if aContinues != bContinues {
+			return aContinues
 		}
 
 		// Keep same target time slot ahead of secondary time slots so if a chosen
 		// court at time T is unavailable, we fall back to sibling courts at time T first!
-		aTimeScore := timePreferenceScore(a.Slots, ruleA.TimeSlots)
-		bTimeScore := timePreferenceScore(b.Slots, ruleB.TimeSlots)
+		aTimeScore := ruleTimePreferenceScore(a.Slots, ruleA)
+		bTimeScore := ruleTimePreferenceScore(b.Slots, ruleB)
 		if aTimeScore != bTimeScore {
 			return aTimeScore < bTimeScore
 		}
@@ -471,6 +542,34 @@ func RankCandidates(candidates []Candidate, rulesByID map[string]config.WatchRul
 		return a.Key < b.Key
 	})
 	return out
+}
+
+func continuesConfirmedCourt(candidate Candidate, rule config.WatchRule) bool {
+	if !config.AllowsCourtChange(rule) || rule.Progress == nil || len(candidate.Slots) == 0 {
+		return false
+	}
+	for i := len(rule.Progress.Orders) - 1; i >= 0; i-- {
+		order := rule.Progress.Orders[i]
+		if order.State == "confirmed" && strings.TrimSpace(order.Court) != "" {
+			return canonicalCourtKey(order.Court) == canonicalCourtKey(candidate.Slots[0].AreaName)
+		}
+	}
+	return false
+}
+
+func ruleTimePreferenceScore(slots []venue.AreaSlot, rule config.WatchRule) int {
+	if rule.BookingGoal == "" {
+		return timePreferenceScore(slots, rule.TimeSlots)
+	}
+	// Clicking the checkboxes in a different order must not change an explicit
+	// goal. Legal candidates are contiguous; compare their earliest start.
+	start := 24 * 60
+	for _, slot := range slots {
+		if minute, _, ok := config.ParseSlotRange(slot.TimeSlot); ok {
+			start = min(start, minute)
+		}
+	}
+	return start
 }
 
 func courtPreferenceScore(slots []venue.AreaSlot, preferred []string) int {

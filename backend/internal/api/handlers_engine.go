@@ -13,6 +13,31 @@ func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.deps.Store.Get().Rules)
 }
 
+func (s *Server) handleReconcileRule(w http.ResponseWriter, r *http.Request) {
+	rule, err := s.deps.Engine.ReconcileRule(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rule)
+}
+
+func (s *Server) handleConfirmRuleNoOrder(w http.ResponseWriter, r *http.Request) {
+	var assertion struct {
+		ConfirmNoOrder bool `json:"confirmNoOrder"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&assertion); err != nil || !assertion.ConfirmNoOrder {
+		writeError(w, http.StatusBadRequest, "请先核对学校订单页，并明确确认本次尝试没有生成订单")
+		return
+	}
+	rule, err := s.deps.Engine.ConfirmRuleNoOrder(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rule)
+}
+
 func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 	var rule config.WatchRule
 	if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
@@ -20,7 +45,7 @@ func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rule.ID = ""
-	saved, err := s.deps.Store.UpsertRule(rule)
+	saved, err := s.deps.Engine.UpsertRule(rule)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -36,7 +61,7 @@ func (s *Server) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rule.ID = id
-	saved, err := s.deps.Store.UpsertRule(rule)
+	saved, err := s.deps.Engine.UpsertRule(rule)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -46,8 +71,8 @@ func (s *Server) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if err := s.deps.Store.DeleteRule(id); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if err := s.deps.Engine.DeleteRule(id); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

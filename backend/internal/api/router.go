@@ -79,6 +79,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 
 	r.Route("/api/venues", func(r chi.Router) {
 		r.Get("/", s.handleListVenues)
+		r.Get("/{id}/booking-limit", s.handleVenueBookingLimit)
 		r.Post("/{id}/favorite", s.handleToggleFavorite)
 		r.Get("/{id}/slots", s.handleVenueSlots)
 	})
@@ -95,6 +96,8 @@ func NewRouter(deps RouterDeps) http.Handler {
 		r.Post("/", s.handleCreateRule)
 		r.Put("/{id}", s.handleUpdateRule)
 		r.Delete("/{id}", s.handleDeleteRule)
+		r.Post("/{id}/reconcile", s.handleReconcileRule)
+		r.Post("/{id}/confirm-no-order", s.handleConfirmRuleNoOrder)
 	})
 
 	r.Get("/api/settings", s.handleGetSettings)

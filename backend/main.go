@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"xjtu-venue-genius/internal/api"
 	"xjtu-venue-genius/internal/auth"
@@ -19,7 +21,7 @@ import (
 	"xjtu-venue-genius/internal/venue"
 )
 
-const appVersion = "1.1.1"
+const appVersion = "1.2.1"
 
 func setupLogging(dir string) *os.File {
 	_ = os.MkdirAll(dir, 0700)
@@ -89,6 +91,15 @@ func main() {
 	broadcaster := engine.NewBroadcaster()
 	eng := engine.New(store, mgr, authSvc, venueClient, broadcaster, nil)
 	eng.SetVault(vaultStore)
+	if err := venueClient.EnableMetadataCache(cfgDir); err != nil {
+		log.Printf("[main] venue metadata cache: %v", err)
+	}
+	venueClient.SetMetadataRefreshAllowed(eng.MetadataRefreshAllowed)
+	metadataCtx, cancelMetadata := context.WithCancel(context.Background())
+	defer cancelMetadata()
+	metadataTicker := time.NewTicker(30 * time.Second)
+	defer metadataTicker.Stop()
+	go runMetadataRefresh(metadataCtx, metadataTicker.C, func() bool { return mgr.IsLoggedIn() && eng.MetadataRefreshAllowed() }, venueClient.RefreshMetadataIfDue)
 
 	router := api.NewRouter(api.RouterDeps{
 		Store:       store,

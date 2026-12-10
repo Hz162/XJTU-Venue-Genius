@@ -242,6 +242,17 @@ class ApiService {
     return (m['favorite'] as bool?) ?? false;
   }
 
+  Future<BookingLimitInfo> fetchBookingLimit(int venueId,
+      {String venueName = ''}) async {
+    final r = await _client.get(_uri('/api/venues/$venueId/booking-limit',
+        venueName.isEmpty ? null : {'venueName': venueName}));
+    final data = _decodeOrThrow(r);
+    if (data is! Map || data['limit'] is! num) {
+      throw const ApiException(502, '场馆连订上限响应格式异常');
+    }
+    return BookingLimitInfo.fromJson(Map<String, dynamic>.from(data));
+  }
+
   Future<SlotsResponse> fetchSlots(int venueId, String date) async {
     final r =
         await _client.get(_uri('/api/venues/$venueId/slots', {'date': date}));
@@ -249,7 +260,13 @@ class ApiService {
     if (data is Map && data['notice'] != null) {
       return SlotsResponse(slots: const [], notice: data['notice'].toString());
     }
-    if (data is! List) return const SlotsResponse(slots: []);
+    if (data is! List) {
+      throw ApiException(
+          r.statusCode,
+          data is Map && data['message'] != null
+              ? data['message'].toString()
+              : '场馆时段响应格式异常，请稍后重试');
+    }
     return SlotsResponse(
       slots: data
           .map((e) => AreaSlot.fromJson(Map<String, dynamic>.from(e as Map)))
@@ -338,6 +355,22 @@ class ApiService {
   Future<void> deleteRule(String id) async {
     final r = await _client.delete(_uri('/api/rules/$id'));
     _decodeOrThrow(r);
+  }
+
+  Future<WatchRule> reconcileRule(String id) async {
+    final r = await _client.post(_uri('/api/rules/$id/reconcile'));
+    return WatchRule.fromJson(
+        Map<String, dynamic>.from(_decodeOrThrow(r) as Map));
+  }
+
+  Future<WatchRule> confirmRuleNoOrder(String id) async {
+    final r = await _client.post(
+      _uri('/api/rules/$id/confirm-no-order'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'confirmNoOrder': true}),
+    );
+    return WatchRule.fromJson(
+        Map<String, dynamic>.from(_decodeOrThrow(r) as Map));
   }
 
   Future<AppSettings> getSettings() async {

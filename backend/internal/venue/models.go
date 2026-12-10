@@ -22,13 +22,27 @@ func (e *NoticeError) Error() string {
 }
 
 type Venue struct {
-	ID         int    `json:"id"`
-	Name       string `json:"name"`
-	Address    string `json:"address,omitempty"`
-	IconType   string `json:"iconType,omitempty"`
-	AdvanceDay int    `json:"advanceDay"`
-	AdvanceNum int    `json:"advanceNum"`
-	Favorite   bool   `json:"favorite,omitempty"`
+	ID                  int       `json:"id"`
+	Name                string    `json:"name"`
+	Address             string    `json:"address,omitempty"`
+	IconType            string    `json:"iconType,omitempty"`
+	AdvanceDay          int       `json:"advanceDay"`
+	AdvanceNum          int       `json:"advanceNum"`
+	AdvanceNumSource    string    `json:"advanceNumSource"`
+	UpdatedAt           time.Time `json:"updatedAt,omitempty"`
+	HistoricalVenueName string    `json:"historicalVenueName,omitempty"`
+	Favorite            bool      `json:"favorite,omitempty"`
+}
+
+type BookingLimitInfo struct {
+	VenueID             int       `json:"venueId"`
+	Limit               int       `json:"limit"`
+	Source              string    `json:"source"`
+	Notice              string    `json:"notice,omitempty"`
+	VenueName           string    `json:"venueName,omitempty"`
+	HistoricalVenueName string    `json:"historicalVenueName,omitempty"`
+	UpdatedAt           time.Time `json:"updatedAt,omitempty"`
+	IdentityConflict    bool      `json:"identityConflict,omitempty"`
 }
 
 type AreaSlot struct {

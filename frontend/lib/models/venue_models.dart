@@ -5,6 +5,9 @@ class Venue {
   final String iconType;
   final int advanceDay;
   final int advanceNum;
+  final String advanceNumSource;
+  final DateTime? updatedAt;
+  final String historicalVenueName;
   final bool favorite;
 
   const Venue({
@@ -13,7 +16,10 @@ class Venue {
     this.address = '',
     this.iconType = '',
     this.advanceDay = 7,
-    this.advanceNum = 8,
+    this.advanceNum = 0,
+    this.advanceNumSource = 'live',
+    this.updatedAt,
+    this.historicalVenueName = '',
     this.favorite = false,
   });
 
@@ -23,7 +29,12 @@ class Venue {
         address: (j['address'] as String?) ?? '',
         iconType: (j['iconType'] as String?) ?? '',
         advanceDay: (j['advanceDay'] as num?)?.toInt() ?? 7,
-        advanceNum: (j['advanceNum'] as num?)?.toInt() ?? 8,
+        advanceNum: _positiveLimit(j['advanceNum']),
+        advanceNumSource: (j['advanceNumSource'] as String?) ??
+            (_positiveLimit(j['advanceNum']) > 0 ? 'live' : 'unknown'),
+        updatedAt: DateTime.tryParse(
+            (j['updatedAt'] ?? j['advanceNumUpdatedAt'] ?? '').toString()),
+        historicalVenueName: (j['historicalVenueName'] as String?) ?? '',
         favorite: (j['favorite'] as bool?) ?? false,
       );
 
@@ -34,8 +45,90 @@ class Venue {
         iconType: iconType,
         advanceDay: advanceDay,
         advanceNum: advanceNum,
+        advanceNumSource: advanceNumSource,
+        updatedAt: updatedAt,
+        historicalVenueName: historicalVenueName,
         favorite: favorite ?? this.favorite,
       );
+}
+
+int _positiveLimit(dynamic value) {
+  final number = value is num ? value.toInt() : 0;
+  return number > 0 ? number : 0;
+}
+
+class BookingLimitInfo {
+  final int venueId;
+  final int limit;
+  final String source;
+  final String notice;
+  final String venueName;
+  final String historicalVenueName;
+  final DateTime? updatedAt;
+
+  const BookingLimitInfo({
+    required this.venueId,
+    this.limit = 0,
+    this.source = 'unknown',
+    this.notice = '',
+    this.venueName = '',
+    this.historicalVenueName = '',
+    this.updatedAt,
+  });
+
+  factory BookingLimitInfo.fromJson(Map<String, dynamic> json) =>
+      BookingLimitInfo(
+        venueId: (json['venueId'] as num?)?.toInt() ?? 0,
+        limit: _positiveLimit(json['limit']),
+        source: (json['source'] as String?) ?? 'unknown',
+        notice: (json['notice'] as String?) ?? '',
+        venueName: (json['venueName'] as String?) ?? '',
+        historicalVenueName: (json['historicalVenueName'] as String?) ?? '',
+        updatedAt: DateTime.tryParse((json['updatedAt'] ?? '').toString()),
+      );
+
+  factory BookingLimitInfo.fromVenue(Venue venue) => BookingLimitInfo(
+        venueId: venue.id,
+        limit: venue.advanceNum > 0 ? venue.advanceNum : 0,
+        source: venue.advanceNum > 0 ? venue.advanceNumSource : 'unknown',
+        venueName: venue.name,
+        historicalVenueName: venue.historicalVenueName,
+        updatedAt: venue.updatedAt,
+      );
+
+  int get submissionLimit => limit > 0 ? limit : 1;
+  String get sourceLabel => limit <= 0
+      ? '未知'
+      : source == 'v1_manual'
+          ? 'v1 说明书'
+          : source == 'cached_live'
+              ? '本地接口缓存'
+              : source == 'live'
+                  ? '场馆接口'
+                  : '未知';
+
+  String? get updatedAtLabel {
+    if (updatedAt == null || updatedAt!.year < 2000) return null;
+    final time = updatedAt!.toUtc().add(const Duration(hours: 8));
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${time.year}-${two(time.month)}-${two(time.day)} '
+        '${two(time.hour)}:${two(time.minute)}:${two(time.second)}（北京时间）';
+  }
+
+  String get description =>
+      limit > 0 ? '单笔连订上限 $limit 段（来源：$sourceLabel）' : '未取得上限，暂按单段提交';
+
+  String get provenance {
+    final lines = <String>[];
+    if (venueName.isNotEmpty && (source == 'live' || source == 'cached_live')) {
+      lines.add('接口场馆：$venueName（ID $venueId）');
+    }
+    if (historicalVenueName.isNotEmpty) {
+      lines.add('v1 记录场馆：$historicalVenueName（ID $venueId）');
+    }
+    if (updatedAtLabel != null) lines.add('最近成功获取：$updatedAtLabel');
+    return lines.join('\n');
+  }
 }
 
 class AreaSlot {
@@ -386,7 +479,8 @@ class OrderInfo {
         createdAt: (j['createdAt'] as String?) ?? '',
         price: (j['price'] as num?)?.toDouble() ?? 0.0,
         details: ((j['details'] as List?) ?? const [])
-            .map((e) => OrderDetail.fromJson(Map<String, dynamic>.from(e as Map)))
+            .map((e) =>
+                OrderDetail.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList(),
         canPay: (j['canPay'] as bool?) ?? false,
         canCancel: (j['canCancel'] as bool?) ?? false,

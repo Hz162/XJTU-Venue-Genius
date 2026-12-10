@@ -1,0 +1,3 @@
+# Keep generated documents intact on Windows; PDF offsets are byte-based.
+*.pdf binary
+*.png binary
