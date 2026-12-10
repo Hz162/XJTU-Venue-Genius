@@ -43,6 +43,8 @@ jobs:
             target: macos
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.release_tag || github.ref }}
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25'
@@ -72,6 +74,20 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.release_tag || github.ref }}
+      - name: Ensure Flutter archive extractor
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install unzip" }
+          }
+          unzip -v
+          if ($LASTEXITCODE -ne 0) { throw "unzip is not available" }
+      - name: Verify extractor in Git Bash
+        shell: bash
+        run: command -v unzip && unzip -v
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -114,6 +130,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.release_tag || github.ref }}
       - uses: subosito/flutter-action@v2
         with: { channel: stable, flutter-version: '3.44.1' }
       - run: sudo apt-get update -qq && sudo apt-get install -y cmake clang pkg-config libgtk-3-dev liblzma-dev
@@ -183,6 +201,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.release_tag || github.ref }}
       - uses: subosito/flutter-action@v2
         with: { channel: stable, flutter-version: '3.44.1' }
       - uses: actions/download-artifact@v4
@@ -221,6 +241,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.release_tag || github.ref }}
 
       - uses: actions/download-artifact@v4
         with:
