@@ -1,0 +1,202 @@
+{
+  "observedAt": "2026-12-11T10:09:09.4655249+08:00",
+  "source": "http://202.117.17.144:8080/web/product/productData.html?page=1&rows=50&merccode=100001&remark=defaultProList",
+  "status": 200,
+  "httpDate": "Fri, 11 Dec 2026 02:09:05 GMT",
+  "total": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ],
+  "rows": [
+    {
+      "id": "301",
+      "name": "兴庆校区东南网球场",
+      "advancenum": 2,
+      "advanceday": 3,
+      "address": "校内邮局二层平台"
+    },
+    {
+      "id": "53",
+      "name": "兴庆校区风雨棚网球场",
+      "advancenum": 1,
+      "advanceday": 4,
+      "address": "梧桐苑北侧"
+    },
+    {
+      "id": "42",
+      "name": "兴庆校区文体中心三楼羽毛球场地",
+      "advancenum": 4,
+      "advanceday": 4,
+      "address": "大学生文体教育中心"
+    },
+    {
+      "id": "121",
+      "name": "健身房（分时段限流）",
+      "advancenum": 1,
+      "advanceday": 5,
+      "address": "文体中心一楼"
+    },
+    {
+      "id": "43",
+      "name": "兴庆校区文体中心乒乓球馆",
+      "advancenum": 4,
+      "advanceday": 5,
+      "address": "大学生文体教育中心"
+    },
+    {
+      "id": "41",
+      "name": "兴庆校区文体中心一楼羽毛球馆",
+      "advancenum": 4,
+      "advanceday": 4,
+      "address": "大学生文体教育中心"
+    },
+    {
+      "id": "55",
+      "name": "兴庆校区文体中心网球馆",
+      "advancenum": 2,
+      "advanceday": 4,
+      "address": "大学生文体教育中心"
+    },
+    {
+      "id": "56",
+      "name": "兴庆校区文体中心壁球馆",
+      "advancenum": 2,
+      "advanceday": 4,
+      "address": "大学生文体教育中心"
+    },
+    {
+      "id": "82",
+      "name": "创新港主楼网球场",
+      "advancenum": 2,
+      "advanceday": 2,
+      "address": "四五号楼间东侧"
+    },
+    {
+      "id": "44",
+      "name": "兴庆校区文体中心一楼健身房",
+      "advancenum": 3,
+      "advanceday": 5,
+      "address": "大学生文体教育中心"
+    },
+    {
+      "id": "105",
+      "name": "创新港三号巨构乒乓球台",
+      "advancenum": 2,
+      "advanceday": 3,
+      "address": "创新港三号巨构坡屋顶"
+    },
+    {
+      "id": "181",
+      "name": "滚筒自行车骑行",
+      "advancenum": 1,
+      "advanceday": 5,
+      "address": "文体中心一楼东侧"
+    },
+    {
+      "id": "362",
+      "name": "雁塔校区财经田径场匹克球场",
+      "advancenum": 2,
+      "advanceday": 3,
+      "address": "位于雁塔校区财经田径场旁"
+    },
+    {
+      "id": "321",
+      "name": "高等工程教育博物馆负一楼羽毛球场",
+      "advancenum": 2,
+      "advanceday": 3,
+      "address": "创新港校区高等工程教育博物馆负一楼"
+    },
+    {
+      "id": "361",
+      "name": "雁塔校区财经田径场网球场",
+      "advancenum": 2,
+      "advanceday": 3,
+      "address": "位于雁塔校区财经田径场旁"
+    },
+    {
+      "id": "341",
+      "name": "高等工程教育博物馆负一层匹克球场",
+      "advancenum": 2,
+      "advanceday": 3,
+      "address": "创新港校区高等工程教育博物馆负一层"
+    },
+    {
+      "id": "103",
+      "name": "创新港二号巨构羽毛球场",
+      "advancenum": 2,
+      "advanceday": 2,
+      "address": "创新港二号巨构坡屋顶"
+    },
+    {
+      "id": "52",
+      "name": "兴庆校区东门网球场",
+      "advancenum": 2,
+      "advanceday": 2,
+      "address": "兴庆校区东南北侧"
+    },
+    {
+      "id": "104",
+      "name": "创新港三号巨构羽毛球场",
+      "advancenum": 2,
+      "advanceday": 2,
+      "address": "创新港三号巨构坡屋顶"
+    },
+    {
+      "id": "102",
+      "name": "创新港一号巨构乒乓球台",
+      "advancenum": 2,
+      "advanceday": 3,
+      "address": "创新港一号巨构坡屋顶"
+    },
+    {
+      "id": "101",
+      "name": "创新港一号巨构羽毛球场",
+      "advancenum": 2,
+      "advanceday": 2,
+      "address": "创新港一号巨构坡屋"
+    },
+    {
+      "id": "54",
+      "name": "兴庆校区南门网球场",
+      "advancenum": 2,
+      "advanceday": 2,
+      "address": "交大南门东侧"
+    },
+    {
+      "id": "51",
+      "name": "医学校区网球场",
+      "advancenum": 2,
+      "advanceday": 2,
+      "address": "医学院田径场旁"
+    },
+    {
+      "id": "50",
+      "name": "雁塔校区财经乒乓球馆",
+      "advancenum": 4,
+      "advanceday": 5,
+      "address": "雁塔财经校区体育中心一楼"
+    }
+  ]
+}

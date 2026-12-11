@@ -21,6 +21,7 @@ type metadataEntry struct {
 	VenueName string    `json:"venueName"`
 	Limit     int       `json:"limit"`
 	UpdatedAt time.Time `json:"updatedAt"`
+	SourceURL string    `json:"sourceUrl,omitempty"`
 	live      bool
 }
 type metadataFile struct {
@@ -43,7 +44,7 @@ func (c *Client) EnableMetadataCache(dir string) error {
 	c.metadataPath = filepath.Join(dir, "venue-metadata.json")
 	raw, err := os.ReadFile(c.metadataPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return c.seedMetadataSnapshotLocked(time.Now())
 	}
 	if err != nil {
 		return err
@@ -58,7 +59,7 @@ func (c *Client) EnableMetadataCache(dir string) error {
 	entries := make(map[int]metadataEntry)
 	now := time.Now()
 	for _, entry := range file.Entries {
-		if entry.VenueID <= 0 || entry.Limit <= 0 || strings.TrimSpace(entry.VenueName) == "" || entry.UpdatedAt.IsZero() || entry.UpdatedAt.After(now.Add(time.Minute)) {
+		if !validMetadataEntry(entry, now) {
 			continue
 		}
 		entries[entry.VenueID] = entry
@@ -73,7 +74,12 @@ func (c *Client) EnableMetadataCache(dir string) error {
 	if file.NextRefresh.After(now) && file.NextRefresh.Before(now.Add(metadataFreshFor)) {
 		c.metadataNextRefresh = file.NextRefresh
 	}
-	return nil
+	return c.seedMetadataSnapshotLocked(now)
+}
+
+func validMetadataEntry(entry metadataEntry, now time.Time) bool {
+	return entry.VenueID > 0 && entry.Limit > 0 && strings.TrimSpace(entry.VenueName) != "" &&
+		!entry.UpdatedAt.IsZero() && !entry.UpdatedAt.After(now)
 }
 
 func (c *Client) persistMetadataLocked() error {
@@ -162,7 +168,10 @@ func (c *Client) mergeMetadataLocked(venues []Venue, now time.Time) {
 			c.metadataNames[v.ID] = v.Name
 		}
 		if v.AdvanceNum > 0 && strings.TrimSpace(v.Name) != "" {
-			c.metadata[v.ID] = metadataEntry{VenueID: v.ID, VenueName: v.Name, Limit: v.AdvanceNum, UpdatedAt: now, live: true}
+			c.metadata[v.ID] = metadataEntry{
+				VenueID: v.ID, VenueName: v.Name, Limit: v.AdvanceNum, UpdatedAt: now,
+				SourceURL: c.baseURL + "/product/productData.html", live: true,
+			}
 			valid = true
 		}
 	}

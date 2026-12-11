@@ -1,5 +1,5 @@
 #define MyAppName "XJTU Venue Genius"
-#define MyAppVersion "1.2.1"
+#define MyAppVersion "1.2.2"
 #define MyAppPublisher "Hz"
 #define MyAppExeName "xjtu_venue_genius.exe"
 

@@ -125,6 +125,7 @@ def render_blocks(blocks: list[dict], st: dict) -> list:
             out.extend([figure, p(b["caption"], "small"), Spacer(1, 8)])
         elif kind in ("table", "catalog"):
             widths = b.get("widths", [0.14, 0.23, 0.63])
+            vertical_padding = b.get("verticalPadding", 6 if kind == "catalog" else 8)
             rows = [[p(text, "tableHeader" if i == 0 else "table") for text in row]
                     for i, row in enumerate(b["rows"])]
             t = Table(rows, colWidths=[CONTENT_W * w for w in widths], repeatRows=1, hAlign="LEFT")
@@ -134,8 +135,8 @@ def render_blocks(blocks: list[dict], st: dict) -> list:
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 9),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 9),
-                ("TOPPADDING", (0, 0), (-1, -1), 6 if kind == "catalog" else 8),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6 if kind == "catalog" else 8),
+                ("TOPPADDING", (0, 0), (-1, -1), vertical_padding),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), vertical_padding),
                 ("LINEBELOW", (0, -1), (-1, -1), .6, LINE),
             ]))
             out.extend([t, Spacer(1, 8)])

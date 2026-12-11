@@ -42,6 +42,7 @@ type BookingLimitInfo struct {
 	VenueName           string    `json:"venueName,omitempty"`
 	HistoricalVenueName string    `json:"historicalVenueName,omitempty"`
 	UpdatedAt           time.Time `json:"updatedAt,omitempty"`
+	SourceURL           string    `json:"sourceUrl,omitempty"`
 	IdentityConflict    bool      `json:"identityConflict,omitempty"`
 }
 

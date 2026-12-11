@@ -110,7 +110,7 @@ func (c *Client) bookingLimitLocked(venueID int, name string) BookingLimitInfo {
 		if entry.live {
 			source = "live"
 		}
-		info := BookingLimitInfo{VenueID: venueID, VenueName: entry.VenueName, Limit: entry.Limit, Source: source, UpdatedAt: entry.UpdatedAt}
+		info := BookingLimitInfo{VenueID: venueID, VenueName: entry.VenueName, Limit: entry.Limit, Source: source, UpdatedAt: entry.UpdatedAt, SourceURL: entry.SourceURL}
 		observed := c.metadataNames[venueID]
 		if (name != "" && !sameVenueName(name, entry.VenueName)) || (observed != "" && !sameVenueName(observed, entry.VenueName)) {
 			info.IdentityConflict = true
