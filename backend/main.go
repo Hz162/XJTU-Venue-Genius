@@ -21,7 +21,7 @@ import (
 	"xjtu-venue-genius/internal/venue"
 )
 
-const appVersion = "1.2.2"
+const appVersion = "1.2.3"
 
 func setupLogging(dir string) *os.File {
 	_ = os.MkdirAll(dir, 0700)

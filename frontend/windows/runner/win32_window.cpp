@@ -11,6 +11,12 @@ namespace {
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
+// Windows 11 supports an explicit outline color. Using the documented value
+// keeps the runner buildable with older Windows SDKs as well.
+constexpr DWORD kDwmBorderColor = 34;
+constexpr COLORREF kDefaultDwmColor = 0xFFFFFFFF;
+constexpr COLORREF kWindowBorderColor = RGB(226, 232, 240);
+
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 
 constexpr const wchar_t kGetPreferredBrightnessRegKey[] =
@@ -210,14 +216,18 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_ACTIVATE:
+      UpdateTheme(hwnd);
       if (child_content_ != nullptr) {
         SetFocus(child_content_);
       }
       return 0;
 
     case WM_DWMCOLORIZATIONCOLORCHANGED:
+    case WM_DWMCOMPOSITIONCHANGED:
+    case WM_THEMECHANGED:
+    case WM_SETTINGCHANGE:
       UpdateTheme(hwnd);
-      return 0;
+      break;
   }
 
   return DefWindowProc(window_handle_, message, wparam, lparam);
@@ -284,5 +294,23 @@ void Win32Window::UpdateTheme(HWND const window) {
     BOOL enable_dark_mode = light_mode == 0;
     DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
                           &enable_dark_mode, sizeof(enable_dark_mode));
+  }
+
+  // Match Flutter's light surface in both active and inactive windows without
+  // changing the native resize frame, rounded corners or DWM shadow. Respect
+  // the system outline in high-contrast mode for visibility.
+  HIGHCONTRAST high_contrast{sizeof(high_contrast)};
+  const bool use_system_outline =
+      SystemParametersInfo(SPI_GETHIGHCONTRAST, sizeof(high_contrast),
+                           &high_contrast, 0) &&
+      (high_contrast.dwFlags & HCF_HIGHCONTRASTON);
+  const COLORREF border_color =
+      use_system_outline ? kDefaultDwmColor : kWindowBorderColor;
+  const HRESULT border_result = DwmSetWindowAttribute(
+      window, kDwmBorderColor, &border_color, sizeof(border_color));
+  if (FAILED(border_result)) {
+    // Unsupported systems (including Windows 10) keep their native outline.
+    // A cosmetic setting must never prevent the application from opening.
+    return;
   }
 }
