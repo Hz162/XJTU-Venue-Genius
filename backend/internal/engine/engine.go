@@ -6,13 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	mrand "math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
-	"strings"
 
 	"xjtu-venue-genius/internal/auth"
 	"xjtu-venue-genius/internal/config"
@@ -372,7 +373,7 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 	var (
 		sprintProtectActive bool
 		sprintBurstActive   bool
-		minBurstIntervalMs  = 500
+		minBurstIntervalMs  = 1000
 		earlyProbeOnly      = true
 		dueEntries          []activeRuleEntry
 		enabledCount        int
@@ -453,6 +454,9 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 				interval = max(interval, int(earlyProbeInterval/time.Millisecond))
 			} else {
 				earlyProbeOnly = false
+				if now.After(window.fastStart.Add(sprintFastBurstDuration)) {
+					interval = max(interval, int(sprintTailBurstInterval/time.Millisecond))
+				}
 			}
 			if interval < minBurstIntervalMs {
 				minBurstIntervalMs = interval
@@ -572,6 +576,8 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 			if errors.As(r.err, &rateErr) {
 				hadRateLimited = true
 				rateLimitDelay = max(rateLimitDelay, rateErr.RetryAfter)
+				e.appendLog("warn", fmt.Sprintf("场馆 #%d (%s) 触发网关频控（%s），自动冷却退避 %.0f 秒",
+					r.key.venueID, r.key.date, rateErr.Error(), rateErr.RetryAfter.Seconds()))
 				continue
 			}
 			var notice *venue.NoticeError
@@ -682,6 +688,10 @@ func (e *Engine) handleAuthExpired(ctx context.Context) {
 	err := e.authSvc.SilentRelogin(ctx)
 	if err == nil {
 		e.appendLog("success", "检测到会话失效，已静默重新登录成功")
+		return
+	}
+	if errors.Is(err, auth.ErrRateLimited) || errors.Is(err, auth.ErrCASThrottled) {
+		e.appendLog("warn", fmt.Sprintf("暂无法验证或恢复登录（%v），保持当前状态并冷却后重试", err))
 		return
 	}
 	var mfaErr *auth.MFANeededError
@@ -805,12 +815,21 @@ func (e *Engine) autoGrabRankedCandidates(ctx context.Context, ranked []matcher.
 			capData, err := e.api.GenerateCaptcha(ctx, cand.VenueID)
 			if err != nil {
 				releaseReservation()
+				var rateErr *venue.RateLimitError
+				if errors.As(err, &rateErr) {
+					e.appendLog("warn", fmt.Sprintf("自动抢场拉取滑块触发频控（%s），退避 %.0f 秒", rateErr.Error(), rateErr.RetryAfter.Seconds()))
+					return rateErr.RetryAfter
+				}
+				if errors.Is(err, auth.ErrRateLimited) || errors.Is(err, auth.ErrCASThrottled) {
+					e.appendLog("warn", fmt.Sprintf("自动抢场拉取滑块暂缓（%v），冷却 3 秒", err))
+					return 3 * time.Second
+				}
 				if errors.Is(err, venue.ErrAuthExpired) {
 					e.handleAuthExpired(ctx)
 					return 2 * time.Second
 				}
 				e.appendLog("warn", fmt.Sprintf("自动抢场拉取验证码失败: %v", err))
-				return 200 * time.Millisecond
+				return 300 * time.Millisecond
 			}
 
 			slider, target260, ok := venue.SolveCaptchaSlider(capData)
@@ -828,6 +847,15 @@ func (e *Engine) autoGrabRankedCandidates(ctx context.Context, ranked []matcher.
 			res, err := e.api.SubmitBooking(ctx, cand.VenueID, cand.Slots, capData.ID, slider)
 			if err != nil {
 				releaseReservation()
+				var rateErr *venue.RateLimitError
+				if errors.As(err, &rateErr) {
+					if clearErr := e.clearRejectedAttempt(pb); clearErr != nil {
+						e.pauseUncertain(pb, clearErr.Error())
+						return time.Second
+					}
+					e.appendLog("warn", fmt.Sprintf("提交预约触发网关频控（%s），冷却退避 %.0f 秒后继续", rateErr.Error(), rateErr.RetryAfter.Seconds()))
+					return rateErr.RetryAfter
+				}
 				if errors.Is(err, venue.ErrAuthExpired) {
 					if clearErr := e.clearRejectedAttempt(pb); clearErr != nil {
 						e.pauseUncertain(pb, clearErr.Error())
@@ -1117,6 +1145,21 @@ func (e *Engine) SubmitPendingBooking(ctx context.Context, pendingID string, sli
 	}
 	res, err := e.api.SubmitBooking(ctx, pb.VenueID, pb.Slots, pb.Captcha.ID, slider)
 	if err != nil {
+		var rateErr *venue.RateLimitError
+		if errors.As(err, &rateErr) {
+			if clearErr := e.clearRejectedAttempt(pb); clearErr != nil {
+				e.pauseUncertain(pb, clearErr.Error())
+				return nil, clearErr
+			}
+			e.appendLog("warn", fmt.Sprintf("手动提交触发网关频控（%s），请稍候 %.0f 秒后重试", rateErr.Error(), rateErr.RetryAfter.Seconds()))
+			e.mu.Lock()
+			if e.pending != nil {
+				e.state = StateAwaitingCaptcha
+				e.armPendingTimerLocked(pendingID)
+			}
+			e.mu.Unlock()
+			return nil, err
+		}
 		if errors.Is(err, venue.ErrAuthExpired) {
 			if clearErr := e.clearRejectedAttempt(pb); clearErr != nil {
 				e.pauseUncertain(pb, clearErr.Error())
@@ -1445,6 +1488,7 @@ func (e *Engine) appendLog(level, msg string) {
 		Level:     level,
 		Message:   msg,
 	}
+	log.Printf("[engine][%s] %s", level, msg)
 	e.mu.Lock()
 	e.logs = append(e.logs, entry)
 	if len(e.logs) > maxRecentLogs {

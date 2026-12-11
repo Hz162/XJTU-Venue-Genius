@@ -347,7 +347,7 @@ class _HomeShellState extends State<HomeShell> {
                 releaseDate: releaseDateStr,
                 preWarmSeconds: 60,
                 burstSeconds: 60,
-                burstIntervalMs: 100,
+                burstIntervalMs: 350,
                 afterBurst: 'watch',
               )
             : null,

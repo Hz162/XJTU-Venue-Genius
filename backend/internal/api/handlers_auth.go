@@ -4,14 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"xjtu-venue-genius/internal/auth"
 	"xjtu-venue-genius/internal/vault"
 )
 
 const maxAutoLoginFailures = 3
+
+func (s *Server) autoLoginRetryDelay() time.Duration {
+	if s.deps.MockMode {
+		return 10 * time.Millisecond
+	}
+	return 1500 * time.Millisecond
+}
 
 func isNonRetryableLoginError(err error) bool {
 	if err == nil {
@@ -62,9 +71,22 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 
 	if probe || !loggedIn {
 		alive := false
+		probeRateLimited := false
 		if s.deps.Auth != nil {
-			alive = s.deps.Auth.IsSessionAlive(r.Context())
-			if !alive && probe {
+			if checker, ok := s.deps.Auth.(interface {
+				CheckSessionAlive(context.Context) (bool, error)
+			}); ok {
+				var checkErr error
+				alive, checkErr = checker.CheckSessionAlive(r.Context())
+				if errors.Is(checkErr, auth.ErrRateLimited) {
+					probeRateLimited = true
+					autoLoginError = checkErr.Error()
+					log.Printf("[api][auth] status probe rate-limited by venue gateway; skipping auto-login")
+				}
+			} else {
+				alive = s.deps.Auth.IsSessionAlive(r.Context())
+			}
+			if !alive && !probeRateLimited && probe {
 				if sso, ok := s.deps.Auth.(interface{ TrySSORelogin(context.Context) bool }); ok {
 					alive = sso.TrySSORelogin(r.Context())
 				}
@@ -72,15 +94,31 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Automatic credential login with 3-strike circuit breaker when cookies/SSO expired.
-		if !alive && probe && cfg.Settings.AutoLogin && s.deps.Vault != nil && s.deps.Auth != nil &&
+		if !alive && !probeRateLimited && probe && cfg.Settings.AutoLogin && s.deps.Vault != nil && s.deps.Auth != nil &&
 			strings.TrimSpace(creds.Account) != "" && creds.LoginPassword != "" {
 			if creds.AutoLoginFailCount >= maxAutoLoginFailures {
 				autoLoginFallback = true
 				autoLoginError = "自动登录连续失败已达上限，已切换为手动登录"
+				log.Printf("[api][auth] auto-login circuit breaker open (failCount=%d)", creds.AutoLoginFailCount)
 			} else {
 				failCount := creds.AutoLoginFailCount
 				rateLimited := false
+				attempt := 0
 				for failCount < maxAutoLoginFailures {
+					if attempt > 0 {
+						timer := time.NewTimer(s.autoLoginRetryDelay())
+						select {
+						case <-r.Context().Done():
+							timer.Stop()
+							rateLimited = true
+							autoLoginError = r.Context().Err().Error()
+						case <-timer.C:
+						}
+						if rateLimited {
+							break
+						}
+					}
+					attempt++
 					lerr := s.deps.Auth.Login(r.Context(), creds.Account, creds.LoginPassword, "")
 					if lerr == nil {
 						_ = s.deps.Vault.ResetAutoLoginFail()
@@ -88,15 +126,18 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 						alive = true
 						autoLoginFallback = false
 						autoLoginError = ""
+						log.Printf("[api][auth] auto-login succeeded on attempt %d", attempt)
 						break
 					}
-					if errors.Is(lerr, auth.ErrRateLimited) {
+					if errors.Is(lerr, auth.ErrRateLimited) || errors.Is(lerr, auth.ErrCASThrottled) {
 						rateLimited = true
 						autoLoginError = lerr.Error()
+						log.Printf("[api][auth] auto-login paused without incrementing failCount: %v", lerr)
 						break
 					}
 					failCount, _ = s.deps.Vault.IncrementAutoLoginFail()
 					autoLoginError = lerr.Error()
+					log.Printf("[api][auth] auto-login attempt %d failed (failCount=%d/%d): %v", attempt, failCount, maxAutoLoginFailures, lerr)
 					if isNonRetryableLoginError(lerr) {
 						for failCount < maxAutoLoginFailures {
 							failCount, _ = s.deps.Vault.IncrementAutoLoginFail()
@@ -124,7 +165,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 					s.deps.Session.SetAccount(creds.Account)
 				}
 			}
-		} else if probe {
+		} else if probe && !probeRateLimited {
 			sessionAlive = false
 			loggedIn = false
 			s.deps.Session.SetLoggedIn(false)
@@ -170,6 +211,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		s.deps.Session.SetCredentials(req.Account, req.Password)
 		s.persistSessionAuthToVault()
+		log.Printf("[api][auth] manual login succeeded")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":            "ok",
 			"account":           s.deps.Session.Account(),
@@ -180,6 +222,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	var mfaErr *auth.MFANeededError
 	if errors.As(err, &mfaErr) {
+		log.Printf("[api][auth] manual login requires MFA (safety=%v): %s", mfaErr.IsSafetyVerify, mfaErr.Reason)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":         "mfa_needed",
 			"state":          mfaErr.State,
@@ -191,6 +234,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	var capErr *auth.CaptchaNeededError
 	if errors.As(err, &capErr) {
+		log.Printf("[api][auth] manual login requires captcha: %s", capErr.Message)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":  "captcha_needed",
 			"message": capErr.Message,
@@ -200,6 +244,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	var choiceErr *auth.AccountChoiceNeededError
 	if errors.As(err, &choiceErr) {
+		log.Printf("[api][auth] manual login requires account choice (%d options)", len(choiceErr.Choices))
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":  "account_choice_needed",
 			"choices": choiceErr.Choices,
@@ -207,6 +252,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	log.Printf("[api][auth] manual login failed: %v", err)
+	if errors.Is(err, auth.ErrRateLimited) || errors.Is(err, auth.ErrCASThrottled) {
+		writeError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
 	writeError(w, http.StatusUnauthorized, err.Error())
 }
 

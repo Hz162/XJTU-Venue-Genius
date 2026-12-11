@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -35,25 +36,52 @@ var (
 )
 
 type Client struct {
-	mgr                  *session.Manager
-	authSvc              *auth.Service
-	rootURL              string
-	baseURL              string
-	epochMu              sync.Mutex
-	captchaEpochs        map[string]int64
-	payMu                sync.Mutex
-	payLocks             map[string]*sync.Mutex
-	queryBudget          queryBudget
-	bookingLimitsMu      sync.RWMutex
-	metadata             map[int]metadataEntry
-	metadataNames        map[int]string
-	metadataPath         string
-	metadataNextRefresh  time.Time
-	metadataAllowed      func() bool
-	bookingLimitsEpoch   int64
-	bookingLimitsRetryAt time.Time
-	bookingLimitsError   error
-	bookingFlight        *catalogueFlight
+	mgr                    *session.Manager
+	authSvc                *auth.Service
+	rootURL                string
+	baseURL                string
+	epochMu                sync.Mutex
+	captchaEpochs          map[string]int64
+	authConfirmMu          sync.Mutex
+	lastAuthConfirmedAt    time.Time
+	lastAuthConfirmedEpoch int64
+	payMu                  sync.Mutex
+	payLocks               map[string]*sync.Mutex
+	queryBudget            queryBudget
+	bookingLimitsMu        sync.RWMutex
+	metadata               map[int]metadataEntry
+	metadataNames          map[int]string
+	metadataPath           string
+	metadataNextRefresh    time.Time
+	metadataAllowed        func() bool
+	bookingLimitsEpoch     int64
+	bookingLimitsRetryAt   time.Time
+	bookingLimitsError     error
+	bookingFlight          *catalogueFlight
+}
+
+func (c *Client) markAuthConfirmed() {
+	epoch := int64(0)
+	if c.mgr != nil {
+		epoch = c.mgr.LoginEpoch()
+	}
+	c.authConfirmMu.Lock()
+	c.lastAuthConfirmedAt = time.Now()
+	c.lastAuthConfirmedEpoch = epoch
+	c.authConfirmMu.Unlock()
+}
+
+func (c *Client) hasRecentAuthConfirmation(window time.Duration) bool {
+	epoch := int64(0)
+	if c.mgr != nil {
+		epoch = c.mgr.LoginEpoch()
+	}
+	c.authConfirmMu.Lock()
+	defer c.authConfirmMu.Unlock()
+	if c.lastAuthConfirmedAt.IsZero() || c.lastAuthConfirmedEpoch != epoch {
+		return false
+	}
+	return time.Since(c.lastAuthConfirmedAt) <= window
 }
 
 func NewClient(mgr *session.Manager, authSvc *auth.Service, rootURL string) *Client {
@@ -188,12 +216,15 @@ func (c *Client) doAjaxGet(ctx context.Context, targetURL, referer string) (stri
 	raw := resp.Body()
 	finalURL := responseFinalURL(resp)
 	if resp.StatusCode() == http.StatusUnauthorized || resp.StatusCode() == http.StatusForbidden {
+		log.Printf("[venue][http] auth rejected status=%d target=%s final=%s", resp.StatusCode(), redactURLForLog(targetURL), redactURLForLog(finalURL))
 		return "", ErrAuthExpired
 	}
 	if session.IsAuthFailureResponse(finalURL, raw) {
+		log.Printf("[venue][http] auth redirect/marker target=%s final=%s", redactURLForLog(targetURL), redactURLForLog(finalURL))
 		return "", ErrAuthExpired
 	}
 	if resp.StatusCode() < 200 || resp.StatusCode() >= 300 {
+		log.Printf("[venue][http] unexpected status=%d target=%s", resp.StatusCode(), redactURLForLog(targetURL))
 		return "", fmt.Errorf("请求失败（HTTP %d）", resp.StatusCode())
 	}
 	text := decodeBody(raw)
@@ -201,7 +232,9 @@ func (c *Client) doAjaxGet(ctx context.Context, targetURL, referer string) (stri
 	trimmed := strings.TrimSpace(text)
 	looksJSON := strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")
 	if strings.HasPrefix(trimmed, "<") || (strings.Contains(ct, "html") && !looksJSON) {
-		return "", &NoticeError{Message: extractNotice(text)}
+		notice := extractNotice(text)
+		log.Printf("[venue][notice] target=%s notice=%q", redactURLForLog(targetURL), notice)
+		return "", &NoticeError{Message: notice}
 	}
 	return text, nil
 }
@@ -403,31 +436,55 @@ func (c *Client) fetchSlotAction(ctx context.Context, action string, serviceID i
 }
 
 func (c *Client) GenerateCaptcha(ctx context.Context, serviceID int) (*CaptchaData, error) {
-	probeURL := fmt.Sprintf("%s/yyuser/searchorder.html?page=1&rows=1", c.baseURL)
-	var probeResp *resty.Response
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		probeResp, err = c.mgr.Client().R().
-			SetContext(probeCtx).
-			SetHeader("Referer", c.baseURL+"/yyuser/searchorder.html").
-			SetHeader("X-Requested-With", "XMLHttpRequest").
-			Get(probeURL)
-		cancel()
-		if err == nil || ctx.Err() != nil {
-			break
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	if session.IsAuthFailureResponse(responseFinalURL(probeResp), probeResp.Body()) {
-		if c.authSvc != nil {
-			if rerr := c.authSvc.SilentRelogin(ctx); rerr != nil {
-				return nil, fmt.Errorf("%w: %v", ErrAuthExpired, rerr)
+	// Skip redundant session pre-probe when an authenticated business request
+	// (such as T-10s sprint readiness check or FetchOrders) just succeeded.
+	if !c.hasRecentAuthConfirmation(30 * time.Second) {
+		probeURL := fmt.Sprintf("%s/yyuser/searchorder.html?page=1&rows=1", c.baseURL)
+		var probeResp *resty.Response
+		var err error
+		for attempt := 0; attempt < 2; attempt++ {
+			release, budgetErr := c.queryBudget.acquire(ctx)
+			if budgetErr != nil {
+				return nil, budgetErr
 			}
-		} else {
-			return nil, ErrAuthExpired
+			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			probeResp, err = c.mgr.Client().R().
+				SetContext(probeCtx).
+				SetHeader("Referer", c.baseURL+"/yyuser/searchorder.html").
+				SetHeader("X-Requested-With", "XMLHttpRequest").
+				Get(probeURL)
+			cancel()
+			limited := c.observeRateLimitResponse(probeResp)
+			release()
+			if limited != nil {
+				return nil, limited
+			}
+			if err == nil || ctx.Err() != nil {
+				break
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if probeResp.StatusCode() == http.StatusUnauthorized ||
+			probeResp.StatusCode() == http.StatusForbidden ||
+			session.IsAuthFailureResponse(responseFinalURL(probeResp), probeResp.Body()) {
+			if c.authSvc != nil {
+				if rerr := c.authSvc.SilentRelogin(ctx); rerr != nil {
+					if errors.Is(rerr, auth.ErrRateLimited) || errors.Is(rerr, auth.ErrCASThrottled) {
+						return nil, rerr
+					}
+					return nil, fmt.Errorf("%w: %v", ErrAuthExpired, rerr)
+				}
+				c.markAuthConfirmed()
+			} else {
+				return nil, ErrAuthExpired
+			}
+		} else if probeResp.StatusCode() >= 200 && probeResp.StatusCode() < 300 {
+			trimmed := strings.TrimSpace(decodeBody(probeResp.Body()))
+			if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
+				c.markAuthConfirmed()
+			}
 		}
 	}
 
@@ -578,19 +635,26 @@ func (c *Client) SubmitBooking(ctx context.Context, serviceID int, slots []AreaS
 			}).
 			Post(c.baseURL + "/order/tobook.html")
 		if err != nil {
+			log.Printf("[venue][book] service=%d request error: %v", serviceID, err)
 			return nil, err
 		}
+		if limited := c.observeRateLimitResponse(resp); limited != nil {
+			return nil, limited
+		}
 		if session.IsAuthFailureResponse(responseFinalURL(resp), resp.Body()) {
+			log.Printf("[venue][book] service=%d auth expired at %s", serviceID, redactURLForLog(responseFinalURL(resp)))
 			return nil, ErrAuthExpired
 		}
 		if resp.StatusCode() == http.StatusNotFound {
 			lastMessage = "预订请求返回 HTTP 404"
+			log.Printf("[venue][book] service=%d attempt=%d HTTP 404", serviceID, attempt+1)
 			if c.mgr.LoginEpoch() != epoch {
 				return &BookingResult{Success: false, Message: "登录态刚已更新，请重新滑动验证码", ErrorKind: ErrKindCaptcha}, nil
 			}
 			continue
 		}
 		if resp.StatusCode() < 200 || resp.StatusCode() >= 300 {
+			log.Printf("[venue][book] service=%d HTTP %d", serviceID, resp.StatusCode())
 			return &BookingResult{
 				Success:   false,
 				Message:   fmt.Sprintf("预订请求返回 HTTP %d", resp.StatusCode()),
@@ -601,23 +665,32 @@ func (c *Client) SubmitBooking(ctx context.Context, serviceID int, slots []AreaS
 		text := decodeBody(resp.Body())
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(text), &obj); err != nil {
-			return &BookingResult{Success: false, Message: extractNotice(text), ErrorKind: ErrKindUnknown}, nil
+			notice := extractNotice(text)
+			log.Printf("[venue][book] service=%d non-JSON response: %q", serviceID, notice)
+			return &BookingResult{Success: false, Message: notice, ErrorKind: ErrKindUnknown}, nil
 		}
 
 		result := readString(obj, "result")
 		message := fixLatin1GBK(readString(obj, "message"))
 		orderObj, _ := obj["object"].(map[string]any)
 		orderID := readString(orderObj, "orderid")
+		orderStatus := ""
+		if nestedOrder, ok := orderObj["order"].(map[string]any); ok {
+			orderStatus = readString(nestedOrder, "status")
+		}
 
 		if orderID != "" || result == "2" {
 			msg := message
 			if msg == "" {
 				msg = "预订成功"
 			}
+			price := readFloat(orderObj, "price")
+			log.Printf("[venue][book] service=%d SUCCESS result=%q orderId=%s price=%.2f orderStatus=%q msg=%q",
+				serviceID, result, orderID, price, orderStatus, msg)
 			return &BookingResult{
 				Success:    true,
 				OrderID:    orderID,
-				Price:      readFloat(orderObj, "price"),
+				Price:      price,
 				Message:    msg,
 				ErrorKind:  ErrKindNone,
 				PaymentURL: c.PaymentURL(orderID),
@@ -633,6 +706,8 @@ func (c *Client) SubmitBooking(ctx context.Context, serviceID int, slots []AreaS
 			lastMessage = fmt.Sprintf("预订失败（%s）", result)
 		}
 		lastKind = ClassifyBookingError(result, lastMessage)
+		log.Printf("[venue][book] service=%d attempt=%d rejected result=%q kind=%s msg=%q",
+			serviceID, attempt+1, result, lastKind, lastMessage)
 
 		if result == "100" && lastKind == ErrKindCaptcha {
 			continue
@@ -720,6 +795,7 @@ func (c *Client) FetchOrders(ctx context.Context, page, pageSize int) (*OrderPag
 	if total != nil {
 		hasMore = page*pageSize < *total
 	}
+	c.markAuthConfirmed()
 	return &OrderPage{
 		Orders:        orders,
 		Page:          page,
@@ -748,6 +824,9 @@ func (c *Client) CancelOrder(ctx context.Context, orderID string) (*OrderActionR
 	resp, err := doCancel()
 	if err != nil {
 		return nil, err
+	}
+	if limited := c.observeRateLimitResponse(resp); limited != nil {
+		return nil, limited
 	}
 	if session.IsAuthFailureResponse(responseFinalURL(resp), resp.Body()) {
 		if c.authSvc != nil {

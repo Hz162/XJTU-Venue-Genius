@@ -48,7 +48,7 @@ class SprintConfig {
     this.releaseDate = '',
     this.preWarmSeconds = 60,
     this.burstSeconds = 60,
-    this.burstIntervalMs = 100,
+    this.burstIntervalMs = 350,
     this.afterBurst = 'watch',
     this.probeLeadMs = 1000,
   });
@@ -58,7 +58,7 @@ class SprintConfig {
         releaseDate: (j['releaseDate'] as String?) ?? '',
         preWarmSeconds: (j['preWarmSeconds'] as num?)?.toInt() ?? 60,
         burstSeconds: (j['burstSeconds'] as num?)?.toInt() ?? 60,
-        burstIntervalMs: (j['burstIntervalMs'] as num?)?.toInt() ?? 100,
+        burstIntervalMs: (j['burstIntervalMs'] as num?)?.toInt() ?? 350,
         afterBurst: (j['afterBurst'] as String?) ?? 'watch',
         probeLeadMs: (j['probeLeadMs'] as num?)?.toInt() ?? 1000,
       );

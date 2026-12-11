@@ -21,19 +21,18 @@ import (
 	"xjtu-venue-genius/internal/venue"
 )
 
-const appVersion = "1.2.3"
+const appVersion = "1.2.4"
 
-func setupLogging(dir string) *os.File {
-	_ = os.MkdirAll(dir, 0700)
+func setupLogging(dir string) io.Closer {
 	path := filepath.Join(dir, "xjtu-venue-genius.log")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	w, err := newRotatingLogWriter(path, defaultLogMaxBytes)
 	if err != nil {
 		return nil
 	}
-	log.SetOutput(io.MultiWriter(os.Stderr, f))
-	log.SetFlags(log.Ldate | log.Ltime)
+	log.SetOutput(io.MultiWriter(os.Stderr, w))
+	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 	fmt.Fprintf(os.Stderr, "Log file: %s\n", path)
-	return f
+	return w
 }
 
 func writePortFile(dir, port string) {
@@ -71,6 +70,7 @@ func main() {
 	if logFile := setupLogging(cfgDir); logFile != nil {
 		defer logFile.Close()
 	}
+	log.Printf("[main] starting XJTU Venue Genius backend v%s (configDir=%s)", appVersion, cfgDir)
 
 	store, err := config.Load(cfgDir)
 	if err != nil {

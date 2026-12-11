@@ -882,3 +882,74 @@ func TestEngine_UnreleasedDateSprintWaitsQuietlyAndPinsTargetDateWhenConvertedTo
 		t.Fatalf("expected post-burst watch to stay pinned on 2026-12-12 across midnight, got %v", queriedDates)
 	}
 }
+
+func TestEngine_SprintTapersAfter10SecondsAndClearsRateLimitedSubmit(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 8, 8, 39, 59, 500_000_000, config.BeijingLoc)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	api := newFakeAPI()
+	api.fetchFn = func(ctx context.Context, serviceID int, date string) ([]venue.AreaSlot, error) {
+		return nil, nil
+	}
+
+	eng, store, _, _ := newTestEngine(t, api, nowFn)
+	_, _ = store.UpsertRule(config.WatchRule{
+		ID: "taper-sprint", Name: "分段冲刺测试", Enabled: true, Priority: 1, VenueID: 42,
+		DateMode: "fixed", FixedDate: "2026-12-12",
+		TimeSlots: []string{"19:00-20:00"}, ConsecutiveHours: 1,
+		CourtPolicy:  config.CourtPolicy{AllowAnyFallback: true},
+		Mode:         "sprint",
+		SprintConfig: &config.SprintConfig{ReleaseDate: "2026-12-08", ReleaseTime: "08:40:00", PreWarmSeconds: 60, BurstSeconds: 60, BurstIntervalMs: 350, AfterBurst: "watch"},
+	})
+
+	// 1) Pre-release early probe window (T-500ms) uses earlyProbeInterval = 700ms
+	if delay := eng.runSingleTick(context.Background()); delay != 700*time.Millisecond {
+		t.Fatalf("early probe delay = %v, want 700ms", delay)
+	}
+
+	// 2) First 10s of burst window (T+2s) uses configured 350ms
+	mu.Lock()
+	now = time.Date(2026, 12, 8, 8, 40, 2, 0, config.BeijingLoc)
+	mu.Unlock()
+	if delay := eng.runSingleTick(context.Background()); delay != 350*time.Millisecond {
+		t.Fatalf("initial burst delay = %v, want 350ms", delay)
+	}
+
+	// 3) After 10s into burst window (T+12s) tapers to 800ms
+	mu.Lock()
+	now = time.Date(2026, 12, 8, 8, 40, 12, 0, config.BeijingLoc)
+	mu.Unlock()
+	if delay := eng.runSingleTick(context.Background()); delay != 800*time.Millisecond {
+		t.Fatalf("tail burst delay after 10s = %v, want 800ms", delay)
+	}
+
+	// 4) Rate-limited SubmitPendingBooking clears pending attempt instead of pausing as uncertain
+	api.fetchFn = func(ctx context.Context, serviceID int, date string) ([]venue.AreaSlot, error) {
+		return []venue.AreaSlot{{AreaDetailID: 1, StockID: 10, AreaName: "1号场", TimeSlot: "19:00-20:00", Price: 20, Date: date, Surplus: 1}}, nil
+	}
+	api.submitFn = func(ctx context.Context, serviceID int, slots []venue.AreaSlot, captchaID string, slider venue.SliderResult) (*venue.BookingResult, error) {
+		return nil, &venue.RateLimitError{RetryAfter: 6 * time.Second, Message: "请求频繁，稍后重试"}
+	}
+	eng.runSingleTick(context.Background())
+	pb := eng.Status().Pending
+	if pb == nil {
+		t.Fatalf("expected pending booking ready for captcha")
+	}
+	_, err := eng.SubmitPendingBooking(context.Background(), pb.PendingID, venue.SliderResult{})
+	var rateErr *venue.RateLimitError
+	if !errors.As(err, &rateErr) {
+		t.Fatalf("expected RateLimitError from SubmitPendingBooking, got %v", err)
+	}
+	if eng.Status().State != StateAwaitingCaptcha {
+		t.Fatalf("expected engine to remain in awaiting_captcha on rate-limit submit, got %s", eng.Status().State)
+	}
+	for _, r := range store.Get().Rules {
+		if r.ID == "taper-sprint" && r.Progress != nil && r.Progress.State == "awaiting_confirmation" {
+			t.Fatalf("rate-limited submit must not freeze rule in awaiting_confirmation: %+v", r.Progress)
+		}
+	}
+}

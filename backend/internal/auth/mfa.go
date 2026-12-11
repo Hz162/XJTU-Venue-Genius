@@ -3,8 +3,10 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	stdlog "log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -81,6 +83,7 @@ func (s *Service) InitMFA(ctx context.Context, mfaType string) (*MFAInitResult, 
 		if msg == "" {
 			msg = fmt.Sprintf("code=%d", j.Code)
 		}
+		stdlog.Printf("[auth][mfa] init failed (flow=%s type=%s): %s", flow, mfaType, msg)
 		return nil, fmt.Errorf("MFA初始化失败: %s", msg)
 	}
 
@@ -197,8 +200,10 @@ func (s *Service) VerifyMFACode(ctx context.Context, code string, trustDevice bo
 		statusOK = v == "2"
 	}
 	if j.Code != 0 || !statusOK {
+		stdlog.Printf("[auth][mfa] verify rejected (flow=%s type=%s code=%d)", info.Flow, info.Type, j.Code)
 		return fmt.Errorf("验证码错误")
 	}
+	stdlog.Printf("[auth][mfa] code verified (flow=%s type=%s trustDevice=%v)", info.Flow, info.Type, trustDevice)
 
 	s.mu.Lock()
 	if s.currentMFA != nil {
@@ -235,10 +240,7 @@ func (s *Service) finishSafetyVerify(ctx context.Context) error {
 		return fmt.Errorf("没有待处理的Safety Verify")
 	}
 
-	fpID := s.mgr.FpVisitorID()
-	if fpID == "" {
-		fpID = GetFingerprint()
-	}
+	fpID := s.visitorID()
 
 	form := url.Values{
 		"secState":    {secState},
@@ -271,12 +273,15 @@ func (s *Service) finishSafetyVerify(ctx context.Context) error {
 	s.mu.Unlock()
 
 	if resp.StatusCode == http.StatusUnauthorized {
+		stdlog.Printf("[auth][mfa] safety verify returned HTTP 401")
 		return fmt.Errorf("二次认证失败")
 	}
 	if isSafetyVerifyPage(body) {
+		stdlog.Printf("[auth][mfa] safety verify returned safety page again")
 		return fmt.Errorf("二次认证未通过，请重试")
 	}
 	if msg := extractAlertMessage(body); msg != "" {
+		stdlog.Printf("[auth][mfa] safety verify alert: %s", msg)
 		return fmt.Errorf("二次认证失败: %s", msg)
 	}
 	if choices := extractAccountChoices(body); len(choices) > 0 {
@@ -286,13 +291,24 @@ func (s *Service) finishSafetyVerify(ctx context.Context) error {
 		s.mu.Unlock()
 		return &AccountChoiceNeededError{Choices: choices}
 	}
+	if resp.StatusCode == http.StatusTooManyRequests || isRateLimitText(string(body)) {
+		stdlog.Printf("[auth][mfa] safety verify landing rate-limited")
+		return ErrRateLimited
+	}
 
-	if s.IsSessionAlive(ctx) {
+	if HasUserNo(string(body)) {
 		s.markLoginSuccess()
 		return nil
+	}
+	if alive, checkErr := s.CheckSessionAlive(ctx); alive {
+		s.markLoginSuccess()
+		return nil
+	} else if errors.Is(checkErr, ErrRateLimited) {
+		return ErrRateLimited
 	}
 	if s.mgr.HasMemoryPassword() {
 		return s.completeLoginAfterMFA(ctx)
 	}
+	stdlog.Printf("[auth][mfa] safety verify passed but venue session not established")
 	return fmt.Errorf("二次认证通过但未能建立场馆系统会话")
 }

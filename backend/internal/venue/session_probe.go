@@ -61,11 +61,13 @@ func (c *Client) ProbeBusinessSession(ctx context.Context) error {
 		return fmt.Errorf("会话检查返回格式异常: %w", err)
 	}
 	if findOrderArray(root, 0) != nil {
+		c.markAuthConfirmed()
 		return nil
 	}
 	// The venue also returns null instead of an array for an empty order list.
 	if object, ok := root.(map[string]any); ok {
 		if rows, present := object["rows"]; present && rows == nil {
+			c.markAuthConfirmed()
 			return nil
 		}
 	}

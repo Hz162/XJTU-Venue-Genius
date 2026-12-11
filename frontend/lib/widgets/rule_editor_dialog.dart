@@ -131,9 +131,10 @@ class _RuleEditorDialogState extends State<RuleEditorDialog> {
     _releaseDateCtrl = TextEditingController(
       text: r?.sprintConfig?.releaseDate ?? '',
     );
-    final initBurst = r?.sprintConfig?.burstIntervalMs ?? 100;
-    _burstIntervalMs =
-        const [100, 200, 250, 350, 500].contains(initBurst) ? initBurst : 100;
+    final initBurst = r?.sprintConfig?.burstIntervalMs ?? 350;
+    _burstIntervalMs = const [250, 350, 500, 800].contains(initBurst)
+        ? initBurst
+        : (initBurst < 250 ? 250 : 350);
     _afterBurst = r?.sprintConfig?.afterBurst ?? 'watch';
     _probeLeadMs = (r?.sprintConfig?.probeLeadMs ?? 1000).clamp(500, 5000);
     _selectedTimeSlots = List<String>.from(
@@ -1046,28 +1047,24 @@ class _RuleEditorDialogState extends State<RuleEditorDialog> {
                                         ),
                                         items: const [
                                           DropdownMenuItem(
-                                            value: 100,
-                                            child: Text('100 ms（极速）'),
-                                          ),
-                                          DropdownMenuItem(
-                                            value: 200,
-                                            child: Text('200 ms'),
-                                          ),
-                                          DropdownMenuItem(
                                             value: 250,
-                                            child: Text('250 ms'),
+                                            child: Text('250 ms（较快）'),
                                           ),
                                           DropdownMenuItem(
                                             value: 350,
-                                            child: Text('350 ms'),
+                                            child: Text('350 ms（推荐）'),
                                           ),
                                           DropdownMenuItem(
                                             value: 500,
-                                            child: Text('500 ms'),
+                                            child: Text('500 ms（稳妥）'),
+                                          ),
+                                          DropdownMenuItem(
+                                            value: 800,
+                                            child: Text('800 ms（保守）'),
                                           ),
                                         ],
                                         onChanged: (v) => setState(
-                                          () => _burstIntervalMs = v ?? 100,
+                                          () => _burstIntervalMs = v ?? 350,
                                         ),
                                       ),
                                     ),

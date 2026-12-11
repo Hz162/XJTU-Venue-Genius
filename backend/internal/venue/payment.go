@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -198,6 +199,7 @@ func (c *Client) PayOrder(ctx context.Context, orderID, payPassword string) (*Pa
 	defer lk.Unlock()
 
 	if paid, amt := c.checkOrderPaidOnce(ctx, orderID); paid {
+		log.Printf("[venue][pay] order=%s already paid/confirmed amount=%.2f", orderID, amt)
 		return &PayResult{
 			Success:    true,
 			OrderID:    orderID,
@@ -207,7 +209,14 @@ func (c *Client) PayOrder(ctx context.Context, orderID, payPassword string) (*Pa
 		}, nil
 	}
 
-	return c.executePayFlow(ctx, orderID, payPassword, false)
+	res, err := c.executePayFlow(ctx, orderID, payPassword, false)
+	if err != nil {
+		log.Printf("[venue][pay] order=%s error: %v", orderID, err)
+	} else if res != nil {
+		log.Printf("[venue][pay] order=%s success=%v amount=%.2f kind=%s pwdNeeded=%v msg=%q",
+			orderID, res.Success, res.PaidAmount, res.ErrorKind, res.PasswordNeeded, res.Message)
+	}
+	return res, err
 }
 
 func (c *Client) executePayFlow(ctx context.Context, orderID, payPassword string, forceWithPassword bool) (*PayResult, error) {

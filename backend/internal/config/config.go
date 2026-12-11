@@ -237,11 +237,11 @@ func NormalizeRule(r WatchRule) (WatchRule, error) {
 			sc.BurstSeconds = 300
 		}
 		if sc.BurstIntervalMs == 0 {
-			sc.BurstIntervalMs = 100
-		} else if sc.BurstIntervalMs < 100 {
-			sc.BurstIntervalMs = 100
-		} else if sc.BurstIntervalMs > 500 {
-			sc.BurstIntervalMs = 500
+			sc.BurstIntervalMs = 350
+		} else if sc.BurstIntervalMs < 250 {
+			sc.BurstIntervalMs = 250
+		} else if sc.BurstIntervalMs > 1000 {
+			sc.BurstIntervalMs = 1000
 		}
 		if sc.ProbeLeadMs == 0 {
 			sc.ProbeLeadMs = 1000

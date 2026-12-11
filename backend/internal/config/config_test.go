@@ -105,8 +105,8 @@ func TestStore_RuleValidationAndPersistence(t *testing.T) {
 	if saved.CourtPolicy.SameCourtMode != "prefer_same" {
 		t.Fatalf("sameCourtMode = %q, want prefer_same", saved.CourtPolicy.SameCourtMode)
 	}
-	if saved.SprintConfig.BurstIntervalMs != 100 {
-		t.Fatalf("burstIntervalMs = %d, want 100", saved.SprintConfig.BurstIntervalMs)
+	if saved.SprintConfig.BurstIntervalMs != 250 {
+		t.Fatalf("burstIntervalMs = %d, want 250", saved.SprintConfig.BurstIntervalMs)
 	}
 	if saved.SprintConfig.PreWarmSeconds != 600 || saved.SprintConfig.BurstSeconds != 300 {
 		t.Fatalf("expected preWarm=600, burst=300, got preWarm=%d burst=%d",

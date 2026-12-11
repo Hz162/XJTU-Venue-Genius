@@ -773,7 +773,7 @@ class _RuleTile extends StatelessWidget {
                   _Tag('P${rule.priority}', primaryColor),
                   _Tag(
                     isSprint
-                        ? '冲刺 ${rule.sprintConfig?.releaseTime ?? ''} (${rule.sprintConfig?.burstIntervalMs ?? 100}ms)'
+                        ? '冲刺 ${rule.sprintConfig?.releaseTime ?? ''} (${rule.sprintConfig?.burstIntervalMs ?? 350}ms)'
                         : '捡漏',
                     isSprint ? warningColor : accentColor,
                   ),

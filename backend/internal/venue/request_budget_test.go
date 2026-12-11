@@ -48,12 +48,12 @@ func TestQueryBudgetSpacesConcurrentVenuesAndCapsInFlight(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if peak > 2 {
-		t.Fatalf("concurrent requests = %d, want <= 2", peak)
+	if peak > 1 {
+		t.Fatalf("concurrent requests = %d, want <= 1", peak)
 	}
 	sort.Slice(starts, func(i, j int) bool { return starts[i].Before(starts[j]) })
 	for i := 1; i < len(starts); i++ {
-		if gap := starts[i].Sub(starts[i-1]); gap < 90*time.Millisecond {
+		if gap := starts[i].Sub(starts[i-1]); gap < 220*time.Millisecond {
 			t.Fatalf("query starts only %v apart", gap)
 		}
 	}
@@ -150,5 +150,85 @@ func TestBookingLimitCacheUsesReportedValuesAndPreservesUnknown(t *testing.T) {
 	}
 	if client.BookingLimit(1) != 3 || client.BookingLimit(2) != 0 || venues[1].AdvanceNum != 0 {
 		t.Fatalf("wrong actual venue limits: %+v", venues)
+	}
+}
+
+func TestPlainTextWhiteHorseRateLimitTriggersSharedEscalatingCooldown(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		// Exact WhiteHorse response: HTTP 200 plain text (no '<' prefix)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("请求频繁，稍后重试"))
+	}))
+	defer server.Close()
+
+	client := NewClient(session.NewManager(t.TempDir()), nil, server.URL)
+	_, err := client.FetchSlots(context.Background(), 301, "2099-01-01", false)
+	var limited *RateLimitError
+	if !errors.As(err, &limited) || limited.RetryAfter != 3*time.Second || limited.Message != "请求频繁，稍后重试" {
+		t.Fatalf("expected 3s RateLimitError on plain-text WhiteHorse body, got err=%v", err)
+	}
+
+	// Shared cooldown must immediately block follow-up requests.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = client.FetchSlots(ctx, 42, "2099-01-01", false)
+	if !errors.Is(err, context.DeadlineExceeded) || hits.Load() != 1 {
+		t.Fatalf("expected follow-up request blocked by shared cooldown, hits=%d err=%v", hits.Load(), err)
+	}
+
+	// Second consecutive hit escalates cooldown 3s -> 6s.
+	client.queryBudget.mu.Lock()
+	client.queryBudget.cooldownUntil = time.Now().Add(-time.Second)
+	client.queryBudget.mu.Unlock()
+	_, err = client.FetchSlots(context.Background(), 301, "2099-01-01", false)
+	var limited2 *RateLimitError
+	if !errors.As(err, &limited2) || limited2.RetryAfter != 6*time.Second {
+		t.Fatalf("expected escalated 6s cooldown on 2nd consecutive hit, got err=%v", err)
+	}
+}
+
+func TestGenerateCaptchaSkipsRedundantPreProbeAfterRecentAuthAndSubmitDetectsRateLimit(t *testing.T) {
+	var paths []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/web/yyuser/searchorder.html":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		case "/gen":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"cap-fast","captcha":{"backgroundImage":"data:image/jpeg;base64,AAA","sliderImage":"data:image/png;base64,BBB","backgroundImageWidth":590,"backgroundImageHeight":360,"sliderImageWidth":110,"sliderImageHeight":360}}`))
+		case "/web/order/tobook.html":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = w.Write([]byte("请求频繁，稍后重试"))
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(session.NewManager(t.TempDir()), nil, server.URL)
+	if err := client.ProbeBusinessSession(context.Background()); err != nil {
+		t.Fatalf("ProbeBusinessSession: %v", err)
+	}
+	capData, err := client.GenerateCaptcha(context.Background(), 42)
+	if err != nil || capData.ID != "cap-fast" {
+		t.Fatalf("GenerateCaptcha: cap=%+v err=%v", capData, err)
+	}
+	mu.Lock()
+	gotPaths := append([]string(nil), paths...)
+	mu.Unlock()
+	if len(gotPaths) != 2 || gotPaths[0] != "/web/yyuser/searchorder.html" || gotPaths[1] != "/gen" {
+		t.Fatalf("expected GenerateCaptcha to skip redundant pre-probe after recent auth, got %v", gotPaths)
+	}
+
+	_, err = client.SubmitBooking(context.Background(), 42, []AreaSlot{{StockID: 1, AreaDetailID: 2, TimeSlot: "18:00-19:00", AreaName: "1号场", Date: "2099-01-01"}}, "cap-fast", SliderResult{})
+	var limited *RateLimitError
+	if !errors.As(err, &limited) || limited.RetryAfter < 3*time.Second {
+		t.Fatalf("expected SubmitBooking to classify WhiteHorse plain text as RateLimitError, got %v", err)
 	}
 }

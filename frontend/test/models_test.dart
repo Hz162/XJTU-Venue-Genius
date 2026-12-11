@@ -87,7 +87,7 @@ void main() {
     expect(decoded.sprintConfig?.burstIntervalMs, 250);
 
     const fastSprint = SprintConfig();
-    expect(fastSprint.burstIntervalMs, 100);
+    expect(fastSprint.burstIntervalMs, 350);
 
     const multiTimeRule = WatchRule(
       name: '同场馆早晚双时段',

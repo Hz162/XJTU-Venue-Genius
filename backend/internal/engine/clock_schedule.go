@@ -9,7 +9,9 @@ import (
 )
 
 const clockEstimateTTL = 10 * time.Minute
-const earlyProbeInterval = 400 * time.Millisecond
+const earlyProbeInterval = 700 * time.Millisecond
+const sprintFastBurstDuration = 10 * time.Second
+const sprintTailBurstInterval = 800 * time.Millisecond
 
 type sprintWindow struct {
 	probeStart       time.Time

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -13,7 +14,7 @@ import (
 
 const (
 	clockProbeAttempts = 3
-	clockProbeSpacing  = 150 * time.Millisecond
+	clockProbeSpacing  = 250 * time.Millisecond
 	clockProbeTimeout  = 1500 * time.Millisecond
 	clockMaxRTT        = 1500 * time.Millisecond
 	clockMaxOffset     = 10 * time.Second
@@ -93,8 +94,9 @@ func (c *Client) ProbeClockEstimate(ctx context.Context) (ClockEstimate, error) 
 		resp, requestErr := httpClient.Do(req)
 		received := time.Now()
 		if resp != nil && (resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != "")) {
-			delay := retryAfterDuration(resp.Header.Get("Retry-After"), received)
-			c.queryBudget.coolDown(delay)
+			rawDelay := retryAfterDuration(resp.Header.Get("Retry-After"), received)
+			delay, streak := c.queryBudget.recordRateLimit(rawDelay)
+			log.Printf("[venue][clock] rate-limited status=%d streak=%d cooldown=%s", resp.StatusCode, streak, delay.Round(time.Millisecond))
 			if resp.Body != nil {
 				resp.Body.Close()
 			}

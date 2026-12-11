@@ -141,7 +141,7 @@ func (e *Engine) verifyBusinessSession(ctx context.Context) SessionReadiness {
 			return e.readinessManualRequired(err.Error(), nil)
 		}
 		var netErr net.Error
-		if errors.Is(err, auth.ErrRateLimited) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.As(err, &netErr) {
+		if errors.Is(err, auth.ErrRateLimited) || errors.Is(err, auth.ErrCASThrottled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.As(err, &netErr) {
 			return SessionReadiness{State: "unavailable", Message: fmt.Sprintf("登录恢复暂不可用：%v", err)}
 		}
 		return SessionReadiness{State: "failed", Message: fmt.Sprintf("登录恢复失败：%v", err)}

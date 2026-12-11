@@ -33,6 +33,8 @@ CLAUDE.md
 Thumbs.db
 .idea/
 .vscode/
+*.log
+xjtu-venue-genius.log*
 
 # Local build, review and rendered-document scratch files
 .tools/

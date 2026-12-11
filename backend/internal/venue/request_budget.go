@@ -3,8 +3,10 @@ package venue
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,9 +16,11 @@ import (
 )
 
 const (
-	minimumQueryInterval   = 100 * time.Millisecond
+	minimumQueryInterval   = 250 * time.Millisecond
 	minimumRateCooldown    = 3 * time.Second
-	maximumQueriesInFlight = 2
+	maxRateCooldown        = 30 * time.Second
+	rateLimitStreakWindow  = 60 * time.Second
+	maximumQueriesInFlight = 1
 )
 
 type queryIntervalContextKey struct{}
@@ -42,12 +46,14 @@ func (e *RateLimitError) Error() string {
 // queryBudget belongs to one Client (and its account/session). Pending callers
 // do not pre-reserve starts: a newly observed cooldown also applies to them.
 type queryBudget struct {
-	mu            sync.Mutex
-	active        int
-	lastStart     time.Time
-	lastInterval  time.Duration
-	cooldownUntil time.Time
-	changed       chan struct{}
+	mu                sync.Mutex
+	active            int
+	lastStart         time.Time
+	lastInterval      time.Duration
+	cooldownUntil     time.Time
+	consecutiveLimits int
+	lastLimitAt       time.Time
+	changed           chan struct{}
 }
 
 func (b *queryBudget) signalLocked() {
@@ -124,6 +130,39 @@ func (b *queryBudget) coolDown(delay time.Duration) {
 	}
 }
 
+// recordRateLimit applies exponential backoff across consecutive WhiteHorse/HTTP
+// rate limits (3s -> 6s -> 12s -> 24s -> 30s) while still honoring any longer
+// server-provided Retry-After header.
+func (b *queryBudget) recordRateLimit(retryAfter time.Duration) (time.Duration, int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	if !b.lastLimitAt.IsZero() && now.Sub(b.lastLimitAt) > rateLimitStreakWindow {
+		b.consecutiveLimits = 0
+	}
+	b.consecutiveLimits++
+	b.lastLimitAt = now
+	streak := b.consecutiveLimits
+
+	escalated := minimumRateCooldown << min(streak-1, 3)
+	if escalated > maxRateCooldown {
+		escalated = maxRateCooldown
+	}
+	delay := max(retryAfter, escalated)
+	until := now.Add(delay)
+	if until.After(b.cooldownUntil) {
+		b.cooldownUntil = until
+		b.signalLocked()
+	}
+	return delay, streak
+}
+
+func (b *queryBudget) recordSuccess() {
+	b.mu.Lock()
+	b.consecutiveLimits = 0
+	b.mu.Unlock()
+}
+
 func retryAfterDuration(raw string, now time.Time) time.Duration {
 	raw = strings.TrimSpace(raw)
 	if seconds, err := strconv.ParseInt(raw, 10, 64); err == nil && seconds > 0 {
@@ -140,6 +179,34 @@ func retryAfterDuration(raw string, now time.Time) time.Duration {
 	return minimumRateCooldown
 }
 
+// isRateLimitBody detects both HTML and plain-text WhiteHorse gateway throttle
+// responses (e.g. HTTP 200 27-byte plain text "请求频繁，稍后重试").
+func isRateLimitBody(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || len(trimmed) > 4096 {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	return strings.Contains(trimmed, "请求频繁") ||
+		strings.Contains(trimmed, "操作频繁") ||
+		strings.Contains(trimmed, "访问频繁") ||
+		strings.Contains(trimmed, "频繁") ||
+		strings.Contains(low, "too many requests")
+}
+
+func redactURLForLog(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
 // observeRateLimitResponse must run before releasing an in-flight query so a
 // queued request cannot slip through before the shared cooldown is recorded.
 func (c *Client) observeRateLimitResponse(resp *resty.Response) *RateLimitError {
@@ -152,14 +219,24 @@ func (c *Client) observeRateLimitResponse(resp *resty.Response) *RateLimitError 
 		(status == http.StatusServiceUnavailable && resp.Header().Get("Retry-After") != "")
 	if !limited {
 		body := strings.TrimSpace(decodeBody(resp.Body()))
-		if strings.HasPrefix(body, "<") && strings.Contains(body, "频繁") {
-			limited, message = true, extractNotice(body)
+		if isRateLimitBody(body) {
+			limited = true
+			if strings.HasPrefix(body, "<") {
+				message = extractNotice(body)
+			} else {
+				message = body
+			}
 		}
 	}
 	if !limited {
+		if status >= 200 && status < 300 {
+			c.queryBudget.recordSuccess()
+		}
 		return nil
 	}
-	delay := retryAfterDuration(resp.Header().Get("Retry-After"), time.Now())
-	c.queryBudget.coolDown(delay)
+	rawDelay := retryAfterDuration(resp.Header().Get("Retry-After"), time.Now())
+	delay, streak := c.queryBudget.recordRateLimit(rawDelay)
+	log.Printf("[venue][rate-limit] status=%d streak=%d cooldown=%s url=%s msg=%q",
+		status, streak, delay.Round(time.Millisecond), redactURLForLog(responseFinalURL(resp)), message)
 	return &RateLimitError{RetryAfter: delay, Message: message}
 }

@@ -220,6 +220,12 @@ func NewManager(configDir string) *Manager {
 	return m
 }
 
+func (m *Manager) ConfigDir() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.configDir
+}
+
 func (m *Manager) Client() *resty.Client {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

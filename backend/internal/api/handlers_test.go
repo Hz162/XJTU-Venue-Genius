@@ -497,4 +497,57 @@ func TestAutoLogin_RateLimitStopsRetryWithoutIncrementingVaultFailCount(t *testi
 	}
 }
 
+type rateLimitedCheckerAuth struct {
+	*fakeAuth
+	checkErr error
+}
+
+func (a *rateLimitedCheckerAuth) CheckSessionAlive(ctx context.Context) (bool, error) {
+	return a.alive, a.checkErr
+}
+
+func TestAuthStatusProbeRateLimitSkipsAutoLogin(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := config.Load(dir)
+	vstore := vault.NewStore(dir)
+	_ = vstore.SaveAuth("2213000001", "good-pwd")
+
+	mgr := session.NewManager(dir)
+	mgr.SetLoggedIn(true)
+	fa := &rateLimitedCheckerAuth{
+		fakeAuth: &fakeAuth{alive: false, mgr: mgr},
+		checkErr: auth.ErrRateLimited,
+	}
+	vapi := &stubVenueAPI{}
+	bc := engine.NewBroadcaster()
+	eng := engine.New(store, mgr, nil, vapi, bc, nil)
+
+	ts := httptest.NewServer(NewRouter(RouterDeps{
+		Store:       store,
+		Vault:       vstore,
+		Session:     mgr,
+		Auth:        fa,
+		Venue:       vapi,
+		Engine:      eng,
+		Broadcaster: bc,
+		MockMode:    true,
+	}))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/auth/status?probe=1")
+	if err != nil {
+		t.Fatalf("probe failed: %v", err)
+	}
+	var st map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+
+	if fa.loginCalls != 0 {
+		t.Fatalf("probe rate-limit must skip auto-login completely, got %d login calls", fa.loginCalls)
+	}
+	if st["loggedIn"] != true || vstore.Status().AutoLoginFailCount != 0 {
+		t.Fatalf("probe rate-limit must preserve existing login state and failCount, got st=%+v vault=%+v", st, vstore.Status())
+	}
+}
+
 

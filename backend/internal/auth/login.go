@@ -62,6 +62,7 @@ func (e *AccountChoiceNeededError) Error() string { return "需要选择账户�
 type Service struct {
 	mu           sync.Mutex
 	reloginMu    sync.Mutex
+	gate         *casGate
 	mgr          *session.Manager
 	venueBaseURL string
 	casBaseURL   string
@@ -94,11 +95,57 @@ func NewService(mgr *session.Manager, venueBaseURL string) *Service {
 		defaultOAuthBaseURL, oauthScope, oauthAppID, oauthState, venueBaseURL)
 
 	return &Service{
+		gate:         newCASGate(),
 		mgr:          mgr,
 		venueBaseURL: venueBaseURL,
 		casBaseURL:   defaultCASBaseURL,
 		oauthURL:     oauthURL,
 	}
+}
+
+func (s *Service) visitorID() string {
+	if s.mgr != nil {
+		if id := s.mgr.FpVisitorID(); id != "" {
+			return id
+		}
+		id := LoadOrCreateFingerprint(s.mgr.ConfigDir())
+		s.mgr.SetFpVisitorID(id)
+		return id
+	}
+	return GetFingerprint()
+}
+
+func maskAccount(acc string) string {
+	acc = strings.TrimSpace(acc)
+	if len(acc) <= 4 {
+		return "****"
+	}
+	return acc[:2] + "****" + acc[len(acc)-2:]
+}
+
+func sanitizeURLForLog(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func isRateLimitText(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || len(trimmed) > 4096 {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	return strings.Contains(trimmed, "请求频繁") ||
+		strings.Contains(trimmed, "操作频繁") ||
+		strings.Contains(trimmed, "访问频繁") ||
+		strings.Contains(low, "too many requests")
 }
 
 func (s *Service) setSafetyStateForTest(info *MFAInfo, triggerURL, execution, secState string) {
@@ -201,16 +248,28 @@ func isCASLoginLanding(casURL string, body []byte) bool {
 }
 
 func (s *Service) IsSessionAlive(ctx context.Context) bool {
+	alive, _ := s.CheckSessionAlive(ctx)
+	return alive
+}
+
+// CheckSessionAlive verifies whether the venue session is active while
+// distinguishing WhiteHorse rate-limiting from genuine session expiration so
+// callers never cascade a venue throttle into unnecessary CAS credential POSTs.
+func (s *Service) CheckSessionAlive(ctx context.Context) (bool, error) {
 	rawResp, body, finalURL, err := s.getWithRetry(ctx, s.venueBaseURL+"/web/index.html", nil)
 	if err != nil {
-		return false
+		return false, err
+	}
+	if rawResp != nil && (rawResp.StatusCode == http.StatusTooManyRequests || isRateLimitText(string(body))) {
+		stdlog.Printf("[auth] session check rate-limited on /web/index.html (status=%d)", rawResp.StatusCode)
+		return false, ErrRateLimited
 	}
 	if session.IsAuthFailureResponse(finalURL, body) {
-		return false
+		return false, nil
 	}
 	if rawResp != nil && rawResp.StatusCode == http.StatusOK {
 		if found, val := findUserNoTagValue(string(body)); found {
-			return val != ""
+			return val != "", nil
 		}
 	}
 
@@ -223,36 +282,46 @@ func (s *Service) IsSessionAlive(ctx context.Context) bool {
 		"X-Requested-With": "XMLHttpRequest",
 	})
 	if err != nil || pResp == nil {
-		return false
+		return false, err
+	}
+	if pResp.StatusCode == http.StatusTooManyRequests || isRateLimitText(string(pBody)) {
+		stdlog.Printf("[auth] session check rate-limited on searchorder.html (status=%d)", pResp.StatusCode)
+		return false, ErrRateLimited
 	}
 	if session.IsAuthFailureResponse(pURL, pBody) || pResp.StatusCode != http.StatusOK {
-		return false
+		return false, nil
 	}
 	trimmed := strings.TrimSpace(string(pBody))
-	return (strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{")) && json.Valid([]byte(trimmed))
+	return (strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{")) && json.Valid([]byte(trimmed)), nil
 }
 
 // TrySSORelogin attempts a zero-credential OAuth->CAS->Venue redirect using an
 // existing CAS cookie (such as TGC) when the venue /web/ session has expired.
 // It never posts credentials or triggers SMS MFA.
 func (s *Service) TrySSORelogin(ctx context.Context) bool {
+	ok, _ := s.trySSORelogin(ctx)
+	return ok
+}
+
+func (s *Service) trySSORelogin(ctx context.Context) (bool, bool) {
 	httpClient := s.mgr.Client().GetClient()
 	if httpClient == nil || httpClient.Jar == nil {
-		return false
+		return false, false
 	}
 	casLoginURL, err := url.Parse(strings.TrimRight(s.casBaseURL, "/") + "/cas/login")
 	if err != nil || len(httpClient.Jar.Cookies(casLoginURL)) == 0 {
-		return false
+		return false, false
 	}
 	s.mgr.ClearVenueCookies(s.venueBaseURL)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.oauthURL, nil)
 	if err != nil {
-		return false
+		return false, false
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return false
+		stdlog.Printf("[auth] SSO relogin request failed: %v", err)
+		return false, false
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -262,18 +331,29 @@ func (s *Service) TrySSORelogin(ctx context.Context) bool {
 		finalURL = resp.Request.URL.String()
 	}
 	bodyStr := string(body)
+	if resp.StatusCode == http.StatusTooManyRequests || isRateLimitText(bodyStr) {
+		stdlog.Printf("[auth] SSO relogin rate-limited at %s (status=%d)", sanitizeURLForLog(finalURL), resp.StatusCode)
+		return false, true
+	}
 	if resp.StatusCode >= 400 ||
 		strings.Contains(finalURL, "login.xjtu.edu.cn") ||
-		strings.Contains(bodyStr, "请求频繁") ||
 		isSafetyVerifyPage(body) ||
 		(strings.Contains(bodyStr, "fm1") && strings.Contains(bodyStr, "execution")) {
-		return false
+		stdlog.Printf("[auth] SSO relogin did not establish session (status=%d final=%s)", resp.StatusCode, sanitizeURLForLog(finalURL))
+		return false, false
 	}
-	if !HasUserNo(bodyStr) && !s.IsSessionAlive(ctx) {
-		return false
+	if !HasUserNo(bodyStr) {
+		alive, checkErr := s.CheckSessionAlive(ctx)
+		if errors.Is(checkErr, ErrRateLimited) {
+			return false, true
+		}
+		if !alive {
+			return false, false
+		}
 	}
 	s.markLoginSuccess()
-	return true
+	stdlog.Printf("[auth] SSO relogin succeeded")
+	return true, false
 }
 
 func (s *Service) SilentRelogin(ctx context.Context) error {
@@ -284,17 +364,24 @@ func (s *Service) SilentRelogin(ctx context.Context) error {
 	if s.mgr.LoginEpoch() != observedEpoch && s.mgr.IsLoggedIn() {
 		return nil
 	}
-	if s.IsSessionAlive(ctx) {
+	if alive, checkErr := s.CheckSessionAlive(ctx); alive {
 		s.mgr.SetLoggedIn(true)
 		return nil
+	} else if errors.Is(checkErr, ErrRateLimited) {
+		stdlog.Printf("[auth] silent relogin deferred: venue gateway rate-limited")
+		return ErrRateLimited
 	}
-	if s.TrySSORelogin(ctx) {
+	if ok, limited := s.trySSORelogin(ctx); ok {
 		return nil
+	} else if limited {
+		stdlog.Printf("[auth] silent relogin deferred: SSO callback rate-limited")
+		return ErrRateLimited
 	}
 	account, password := s.mgr.Credentials()
 	if account == "" || password == "" {
 		return ErrNoMemoryPassword
 	}
+	stdlog.Printf("[auth] silent relogin falling back to CAS credential login for %s", maskAccount(account))
 	return s.Login(ctx, account, password, "")
 }
 
@@ -354,67 +441,102 @@ func (s *Service) Login(ctx context.Context, account, password, captcha string) 
 
 	var encPwd string
 	var err error
+	detectedInFlow := false
 
 	if retryCaptcha {
 		encPwd, err = EncryptPassword(password)
 		if err != nil {
 			return err
 		}
-		if need, st, derr := s.detectMFA(ctx, account, encPwd, fpID); derr == nil && st != "" {
-			mfaState = st
-			if need {
-				s.recordMFAState(st, MFAFlowMFA)
-				return &MFANeededError{State: st, Reason: "需要MFA短信/邮箱验证"}
+		need, st, derr := s.detectMFA(ctx, account, encPwd, fpID)
+		if errors.Is(derr, ErrCASThrottled) {
+			return derr
+		}
+		if derr == nil {
+			detectedInFlow = true
+			if st != "" {
+				mfaState = st
+				if need {
+					stdlog.Printf("[auth] MFA required (captcha retry) for %s", maskAccount(account))
+					s.recordMFAState(st, MFAFlowMFA)
+					return &MFANeededError{State: st, Reason: "需要MFA短信/邮箱验证"}
+				}
 			}
 		}
 	} else {
-		fpID = GetFingerprint()
-		s.mgr.SetFpVisitorID(fpID)
+		fpID = s.visitorID()
 
-		fetchOAuth := func() ([]byte, string, error) {
+		fetchOAuth := func() ([]byte, string, int, error) {
 			hc := s.mgr.Client().GetClient()
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.oauthURL, nil)
 			if err != nil {
-				return nil, "", err
+				return nil, "", 0, err
 			}
 			resp, err := hc.Do(req)
 			if err != nil {
-				return nil, "", fmt.Errorf("访问统一认证平台失败: %w", err)
+				return nil, "", 0, fmt.Errorf("访问统一认证平台失败: %w", err)
 			}
 			b, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			return b, resp.Request.URL.String(), nil
+			return b, resp.Request.URL.String(), resp.StatusCode, nil
 		}
 
 		var body []byte
-		body, casURL, err = fetchOAuth()
+		var statusCode int
+		body, casURL, statusCode, err = fetchOAuth()
 		if err != nil {
+			stdlog.Printf("[auth] OAuth entry failed: %v", err)
 			return err
 		}
 		if mfaErr := s.captureSafetyVerify(casURL, body); mfaErr != nil {
+			stdlog.Printf("[auth] Safety Verify required at OAuth entry for %s", maskAccount(account))
 			return mfaErr
 		}
 		if !isCASLoginLanding(casURL, body) {
-			if HasUserNo(string(body)) || (!strings.Contains(string(body), "请求频繁") && s.IsSessionAlive(ctx)) {
+			if statusCode == http.StatusTooManyRequests || isRateLimitText(string(body)) {
+				stdlog.Printf("[auth] OAuth landing rate-limited (status=%d final=%s), preserving cookies", statusCode, sanitizeURLForLog(casURL))
+				return ErrRateLimited
+			}
+			if HasUserNo(string(body)) {
+				s.markLoginSuccess()
+				return nil
+			}
+			alive, checkErr := s.CheckSessionAlive(ctx)
+			if errors.Is(checkErr, ErrRateLimited) {
+				return ErrRateLimited
+			}
+			if alive {
 				s.markLoginSuccess()
 				return nil
 			}
 			s.mgr.ResetClientKeepCredentials()
-			body, casURL, err = fetchOAuth()
+			body, casURL, statusCode, err = fetchOAuth()
 			if err != nil {
+				stdlog.Printf("[auth] OAuth retry after cookie reset failed: %v", err)
 				return err
 			}
 			if mfaErr := s.captureSafetyVerify(casURL, body); mfaErr != nil {
+				stdlog.Printf("[auth] Safety Verify required after cookie reset for %s", maskAccount(account))
 				return mfaErr
 			}
 			if !isCASLoginLanding(casURL, body) {
-				if strings.Contains(string(body), "请求频繁") {
+				if statusCode == http.StatusTooManyRequests || isRateLimitText(string(body)) {
+					stdlog.Printf("[auth] OAuth retry rate-limited (status=%d final=%s)", statusCode, sanitizeURLForLog(casURL))
 					return ErrRateLimited
 				}
-				if HasUserNo(string(body)) || s.IsSessionAlive(ctx) {
+				if HasUserNo(string(body)) {
 					s.markLoginSuccess()
 					return nil
 				}
+				alive, checkErr := s.CheckSessionAlive(ctx)
+				if errors.Is(checkErr, ErrRateLimited) {
+					return ErrRateLimited
+				}
+				if alive {
+					s.markLoginSuccess()
+					return nil
+				}
+				stdlog.Printf("[auth] unexpected non-CAS landing (status=%d final=%s)", statusCode, sanitizeURLForLog(casURL))
 				return fmt.Errorf("未跳转到CAS登录页: %s", casURL)
 			}
 		}
@@ -437,7 +559,12 @@ func (s *Service) Login(ctx context.Context, account, password, captcha string) 
 		}
 
 		needMFA := false
-		if need, st, derr := s.detectMFA(ctx, account, encPwd, fpID); derr == nil {
+		need, st, derr := s.detectMFA(ctx, account, encPwd, fpID)
+		if errors.Is(derr, ErrCASThrottled) {
+			return derr
+		}
+		if derr == nil {
+			detectedInFlow = true
 			mfaState = st
 			needMFA = need
 		}
@@ -450,6 +577,7 @@ func (s *Service) Login(ctx context.Context, account, password, captcha string) 
 		s.mu.Unlock()
 
 		if needMFA {
+			stdlog.Printf("[auth] MFA detect triggered for %s", maskAccount(account))
 			s.recordMFAState(mfaState, MFAFlowMFA)
 			return &MFANeededError{State: mfaState, Reason: "需要MFA短信/邮箱验证"}
 		}
@@ -462,10 +590,21 @@ func (s *Service) Login(ctx context.Context, account, password, captcha string) 
 		return &CaptchaNeededError{Message: "请输入验证码"}
 	}
 
-	return s.postCASRaw(ctx, casURL, account, encPwd, execution, mfaState, fpID, captcha, "true")
+	return s.postCASRawWithFlow(ctx, casURL, account, encPwd, execution, mfaState, fpID, captcha, "true", detectedInFlow)
 }
 
 func (s *Service) postCASRaw(ctx context.Context, casURL, account, encPwd, execution, mfaState, fpID, captcha, trustAgent string) error {
+	return s.postCASRawWithFlow(ctx, casURL, account, encPwd, execution, mfaState, fpID, captcha, trustAgent, false)
+}
+
+func (s *Service) postCASRawWithFlow(ctx context.Context, casURL, account, encPwd, execution, mfaState, fpID, captcha, trustAgent string, sameFlow bool) error {
+	release, gateErr := s.gate.Acquire(ctx, sameFlow)
+	if gateErr != nil {
+		stdlog.Printf("[auth] CAS login blocked by gate for %s: %v", maskAccount(account), gateErr)
+		return gateErr
+	}
+	defer release()
+
 	s.mgr.ClearVenueCookies(s.venueBaseURL)
 	s.mu.Lock()
 	fc := s.failCount
@@ -494,22 +633,31 @@ func (s *Service) postCASRaw(ctx context.Context, casURL, account, encPwd, execu
 
 	resp, err := s.mgr.Client().GetClient().Do(req)
 	if err != nil {
+		stdlog.Printf("[auth] CAS POST failed for %s: %v", maskAccount(account), err)
 		return fmt.Errorf("CAS登录请求失败: %w", err)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 
+	finalURL := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+
 	if resp.StatusCode == http.StatusUnauthorized {
 		s.mu.Lock()
 		s.failCount++
 		s.mu.Unlock()
+		s.gate.RecordFailure()
+		stdlog.Printf("[auth] CAS returned HTTP 401 for %s", maskAccount(account))
 		return fmt.Errorf("登录失败：学号或密码错误")
 	}
 
 	// Must check Safety Verify and Account Choice BEFORE generic fm1/execution login
 	// form handling, because CAS renders both pages inside <form id="fm1"> with
 	// <input name="execution"> and no el-alert.
-	if mfaErr := s.captureSafetyVerify(resp.Request.URL.String(), body); mfaErr != nil {
+	if mfaErr := s.captureSafetyVerify(finalURL, body); mfaErr != nil {
+		stdlog.Printf("[auth] CAS triggered Safety Verify after POST for %s", maskAccount(account))
 		return mfaErr
 	}
 
@@ -518,6 +666,7 @@ func (s *Service) postCASRaw(ctx context.Context, casURL, account, encPwd, execu
 		s.accountChoiceExecution = extractExecution(body)
 		s.accountChoices = choices
 		s.mu.Unlock()
+		stdlog.Printf("[auth] CAS returned %d account choices for %s", len(choices), maskAccount(account))
 		return &AccountChoiceNeededError{Choices: choices}
 	}
 
@@ -529,7 +678,7 @@ func (s *Service) postCASRaw(ctx context.Context, casURL, account, encPwd, execu
 		if newExec := extractExecution(body); newExec != "" {
 			s.mu.Lock()
 			s.captchaExecution = newExec
-			s.captchaCASURL = resp.Request.URL.String()
+			s.captchaCASURL = finalURL
 			s.mu.Unlock()
 		}
 	}
@@ -538,6 +687,7 @@ func (s *Service) postCASRaw(ctx context.Context, casURL, account, encPwd, execu
 		s.mu.Lock()
 		s.failCount++
 		s.mu.Unlock()
+		s.gate.RecordFailure()
 		reason := alertMsg
 		if reason == "" || strings.Contains(reason, "reCAPTCHA") {
 			if captcha != "" {
@@ -546,6 +696,7 @@ func (s *Service) postCASRaw(ctx context.Context, casURL, account, encPwd, execu
 				reason = "需要输入登录验证码"
 			}
 		}
+		stdlog.Printf("[auth] CAS returned captcha/login page for %s: %s", maskAccount(account), reason)
 		return &CaptchaNeededError{Message: reason}
 	}
 
@@ -553,18 +704,29 @@ func (s *Service) postCASRaw(ctx context.Context, casURL, account, encPwd, execu
 		s.mu.Lock()
 		s.failCount++
 		s.mu.Unlock()
+		s.gate.RecordFailure()
+		stdlog.Printf("[auth] CAS alert for %s: %s", maskAccount(account), alertMsg)
 		return fmt.Errorf("登录失败: %s", alertMsg)
 	}
 
-	if strings.Contains(bodyStr, "请求频繁") {
+	if resp.StatusCode == http.StatusTooManyRequests || isRateLimitText(bodyStr) {
+		stdlog.Printf("[auth] post-CAS landing rate-limited at %s (status=%d)", sanitizeURLForLog(finalURL), resp.StatusCode)
 		return ErrRateLimited
 	}
 
-	if !HasUserNo(bodyStr) && !s.IsSessionAlive(ctx) {
-		return fmt.Errorf("登录失败：无法建立体育场馆系统会话")
+	if !HasUserNo(bodyStr) {
+		alive, checkErr := s.CheckSessionAlive(ctx)
+		if errors.Is(checkErr, ErrRateLimited) {
+			return ErrRateLimited
+		}
+		if !alive {
+			stdlog.Printf("[auth] post-CAS failed to establish venue session (status=%d final=%s)", resp.StatusCode, sanitizeURLForLog(finalURL))
+			return fmt.Errorf("登录失败：无法建立体育场馆系统会话")
+		}
 	}
 
 	s.markLoginSuccess()
+	stdlog.Printf("[auth] login succeeded for %s", maskAccount(account))
 	return nil
 }
 
@@ -635,13 +797,10 @@ func (s *Service) completeLoginAfterMFA(ctx context.Context) error {
 	}
 
 	if fpID == "" {
-		fpID = s.mgr.FpVisitorID()
-	}
-	if fpID == "" {
-		fpID = GetFingerprint()
+		fpID = s.visitorID()
 	}
 
-	return s.postCASRaw(ctx, casURL, account, encPwd, execution, mfaState, fpID, "", trustAgent)
+	return s.postCASRawWithFlow(ctx, casURL, account, encPwd, execution, mfaState, fpID, "", trustAgent, false)
 }
 
 func (s *Service) ChooseAccount(ctx context.Context, label string) error {
@@ -665,10 +824,7 @@ func (s *Service) ChooseAccount(ctx context.Context, label string) error {
 		}
 	}
 
-	fpID := s.mgr.FpVisitorID()
-	if fpID == "" {
-		fpID = GetFingerprint()
-	}
+	fpID := s.visitorID()
 
 	form := url.Values{
 		"execution":   {execVal},
@@ -723,6 +879,12 @@ func (s *Service) FetchCaptcha(ctx context.Context) ([]byte, string, error) {
 }
 
 func (s *Service) detectMFA(ctx context.Context, account, encPwd, fpID string) (bool, string, error) {
+	release, gateErr := s.gate.Acquire(ctx, false)
+	if gateErr != nil {
+		return false, "", gateErr
+	}
+	defer release()
+
 	resp, err := s.mgr.Client().R().SetContext(ctx).
 		SetHeader("Content-Type", "application/x-www-form-urlencoded").
 		SetFormData(map[string]string{
@@ -765,6 +927,7 @@ func (s *Service) markLoginSuccess() {
 	s.pendingMFAState = ""
 	s.mu.Unlock()
 
+	s.gate.RecordSuccess()
 	s.mgr.SetLoggedIn(true)
 	s.mgr.BumpEpoch()
 	if err := s.mgr.SaveCookies(); err != nil {
