@@ -21,7 +21,7 @@ import (
 	"xjtu-venue-genius/internal/venue"
 )
 
-const appVersion = "1.2.4"
+const appVersion = "1.2.5"
 
 func setupLogging(dir string) io.Closer {
 	path := filepath.Join(dir, "xjtu-venue-genius.log")

@@ -454,9 +454,6 @@ func (e *Engine) runSingleTick(ctx context.Context) time.Duration {
 				interval = max(interval, int(earlyProbeInterval/time.Millisecond))
 			} else {
 				earlyProbeOnly = false
-				if now.After(window.fastStart.Add(sprintFastBurstDuration)) {
-					interval = max(interval, int(sprintTailBurstInterval/time.Millisecond))
-				}
 			}
 			if interval < minBurstIntervalMs {
 				minBurstIntervalMs = interval

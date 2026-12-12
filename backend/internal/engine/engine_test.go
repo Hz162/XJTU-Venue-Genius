@@ -883,7 +883,7 @@ func TestEngine_UnreleasedDateSprintWaitsQuietlyAndPinsTargetDateWhenConvertedTo
 	}
 }
 
-func TestEngine_SprintTapersAfter10SecondsAndClearsRateLimitedSubmit(t *testing.T) {
+func TestEngine_SprintKeepsSelectedIntervalAndClearsRateLimitedSubmit(t *testing.T) {
 	var mu sync.Mutex
 	now := time.Date(2026, 12, 8, 8, 39, 59, 500_000_000, config.BeijingLoc)
 	nowFn := func() time.Time {
@@ -919,12 +919,14 @@ func TestEngine_SprintTapersAfter10SecondsAndClearsRateLimitedSubmit(t *testing.
 		t.Fatalf("initial burst delay = %v, want 350ms", delay)
 	}
 
-	// 3) After 10s into burst window (T+12s) tapers to 800ms
-	mu.Lock()
-	now = time.Date(2026, 12, 8, 8, 40, 12, 0, config.BeijingLoc)
-	mu.Unlock()
-	if delay := eng.runSingleTick(context.Background()); delay != 800*time.Millisecond {
-		t.Fatalf("tail burst delay after 10s = %v, want 800ms", delay)
+	// 3) Later in the burst window (T+12s, T+50s) keeps the selected 350ms; no taper
+	for _, sec := range []int{12, 50} {
+		mu.Lock()
+		now = time.Date(2026, 12, 8, 8, 40, sec, 0, config.BeijingLoc)
+		mu.Unlock()
+		if delay := eng.runSingleTick(context.Background()); delay != 350*time.Millisecond {
+			t.Fatalf("burst delay at T+%ds = %v, want 350ms (no taper)", sec, delay)
+		}
 	}
 
 	// 4) Rate-limited SubmitPendingBooking clears pending attempt instead of pausing as uncertain
